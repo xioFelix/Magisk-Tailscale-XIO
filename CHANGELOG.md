@@ -10,6 +10,7 @@
 - Open current and legacy WebUI X activities from Magisk. Add native ARM64 and browser coverage to CI.
 - Colour the WebUI log view by severity (error / warning / throttled / debug), with a left stripe and a level badge per line, and filter chips that show how many lines are errors or warnings.
 - Show `tailscaled` log timestamps in local time. `tailscaled` is a Go program and Android has no `/etc/localtime`, so it logs in UTC while `tsctl` logs in local time; the two used to be hours apart.
+- Split the README into an English default (`README.md`) and a Chinese translation (`README.zh-CN.md`), with a language switcher on both.
 
 ## v1.106.4-r2 (2026-12-06)
 
