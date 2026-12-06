@@ -37,6 +37,20 @@ wait_until() { # wait_until SECONDS command...
   return 1
 }
 
+# A stand-in for a "foreign" tailscaled: a real executable at that path that
+# just stays alive, so /proc/<pid>/{comm,exe} look right. Copying `sleep` is not
+# enough on distros where coreutils is a single multicall binary: it dispatches
+# on argv[0] and dies with "coreutils: unknown program 'tailscaled'", leaving
+# the test with a process that already exited. Compile a tiny sleeper instead,
+# and fall back to the copy where there is no compiler.
+foreign_binary() { # foreign_binary PATH
+  if command -v cc > /dev/null 2>&1; then
+    printf '#include <unistd.h>\nint main(void) { for (;;) sleep(3600); }\n' > "$T/sleeper.c" &&
+      cc -o "$1" "$T/sleeper.c" 2> /dev/null && return 0
+  fi
+  cp "$(command -v sleep)" "$1"
+}
+
 echo "== shellcheck"
 SC_FILES=(module/scripts/tsctl module/scripts/common.sh module/scripts/update.sh module/customize.sh
   module/service.sh module/action.sh module/uninstall.sh module/system/bin/tailscale module/system/bin/tsctl)
@@ -328,14 +342,25 @@ check "binaries untouched after refusal" sh -c "'$MODDIR/bin/tailscale' version 
 echo "== conflicting tailscaled"
 tsctl stop > /dev/null
 mkdir -p "$T/other"
-cp "$(command -v sleep)" "$T/other/tailscaled"
-"$T/other/tailscaled" 300 &
-OTHER=$!
-tsctl start > /dev/null 2>&1
-check "refuses to start next to another tailscaled" wait_until 5 grep -qx conflict "$DATA/run/state"
-check "doctor reports the conflict" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' doctor | grep -q CONFLICT"
-kill "$OTHER"
-check "starts once it is gone" wait_until 40 grep -qx running "$DATA/run/state"
+fake=0
+if foreign_binary "$T/other/tailscaled"; then
+  "$T/other/tailscaled" 300 &
+  OTHER=$!
+  sleep 1
+  kill -0 "$OTHER" 2> /dev/null && fake=1
+fi
+if [ "$fake" = 1 ]; then
+  tsctl start > /dev/null 2>&1
+  check "refuses to start next to another tailscaled" wait_until 5 grep -qx conflict "$DATA/run/state"
+  check "doctor reports the conflict" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' doctor | grep -q CONFLICT"
+  kill "$OTHER" 2> /dev/null
+  wait "$OTHER" 2> /dev/null
+  check "starts once it is gone" wait_until 40 grep -qx running "$DATA/run/state"
+else
+  echo "  (skipped: could not fake a foreign tailscaled on this system)"
+  tsctl start > /dev/null 2>&1
+  wait_until 40 grep -qx running "$DATA/run/state"
+fi
 
 echo "== stop"
 sup=$(cat "$DATA/run/supervisor.pid")
