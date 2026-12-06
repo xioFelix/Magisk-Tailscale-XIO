@@ -117,6 +117,8 @@ MagicDNS 名称（`*.ts.net`）只有在 sing-box 能拿到域名时（开启嗅
 
 需要发布不涉及 Tailscale 版本变化的模块改动时，先在 `CHANGELOG.md` 的 `## Unreleased` 下面写更新说明，再勾选 **force** 运行 Release。
 
+Release 失败时会自动开一个标题为 `Release workflow is failing` 的 issue，后续每次失败追加评论，恢复正常后自动关闭。定时任务失败不会有人盯着 Actions 页面，这条 issue 就是唯一能主动通知到你的信号——模块会静默地停止跟随上游版本。
+
 ## 开发
 
 ```sh

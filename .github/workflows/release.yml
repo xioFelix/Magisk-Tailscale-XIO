@@ -30,8 +30,11 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      # Actions are pinned to a commit SHA: a tag can be moved to point at new
+      # code, a SHA cannot. Dependabot knows how to bump pinned SHAs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Plan
         id: plan
@@ -42,7 +45,21 @@ jobs:
 
       - name: Install test tools
         if: steps.plan.outputs.release == 'true'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static shellcheck
+        run: |
+          need=()
+          command -v busybox > /dev/null || need+=(busybox-static)
+          command -v shellcheck > /dev/null || need+=(shellcheck)
+          if [ ${#need[@]} -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "${need[@]}"
+          fi
+
+      - name: Cache Tailscale tarballs
+        if: steps.plan.outputs.release == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .cache/tarballs
+          key: ts-tarballs-release-${{ steps.plan.outputs.ts_version }}-${{ vars.BUILD_ARCHES || 'arm64' }}
 
       - name: Test
         if: steps.plan.outputs.release == 'true'
@@ -56,7 +73,7 @@ jobs:
           VERSION: ${{ steps.plan.outputs.version }}
           VERSION_CODE: ${{ steps.plan.outputs.version_code }}
           UPDATE_JSON_URL: ${{ vars.UPDATE_JSON_URL }}
-        run: bash tools/build.sh --ts-version "$TS_VERSION" --version "$VERSION" --version-code "$VERSION_CODE" --arch "${{ vars.BUILD_ARCHES || 'arm64' }}"
+        run: bash tools/build.sh --ts-version "$TS_VERSION" --version "$VERSION" --version-code "$VERSION_CODE" --arch "${{ vars.BUILD_ARCHES || 'arm64' }}" --cache-dir .cache/tarballs
 
       - name: Publish
         if: steps.plan.outputs.release == 'true'
@@ -82,3 +99,38 @@ jobs:
           git add update.json CHANGELOG.md
           git commit -m "release: $VERSION (Tailscale $TS_VERSION)"
           git push
+
+  # A scheduled workflow that fails is silent: nobody watches the Actions tab,
+  # and the module quietly stops tracking upstream. Leave a trail that reaches
+  # the maintainer through GitHub notifications instead.
+  notify:
+    needs: release
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Report the outcome
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.release.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Release workflow is failing"
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "$title in:title" --json number --jq '.[0].number // empty')
+
+          if [ "$RESULT" = failure ]; then
+            body=$(printf 'The scheduled release run failed.\n\n%s\n\nUntil this is fixed the module keeps serving the last published version and stops tracking upstream Tailscale releases.\n' "$RUN_URL")
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" \
+              --comment "Back to green: $RUN_URL"
+          fi

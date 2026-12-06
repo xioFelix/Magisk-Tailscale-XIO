@@ -176,6 +176,25 @@ SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --
   --version-code 2026120601 --arch x64 --tarball-dir "$TB" --out "$T/dist2" > /dev/null 2>&1
 check "build is reproducible" test "$SUM1" = "$(sha256sum "$T/dist2/tailscale_xio-v1.106.4-r1.zip" | cut -d' ' -f1)"
 
+# --cache-dir is what CI uses to avoid re-downloading the same tarball every run.
+CACHE=$T/cache
+mkdir -p "$CACHE"
+cp "$TB/tailscale_1.106.4_amd64.tgz" "$TB/tailscale_1.106.4_amd64.tgz.sha256" "$CACHE/"
+if out=$(SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
+  --version-code 2026120601 --arch x64 --cache-dir "$CACHE" --out "$T/dist3" 2>&1); then
+  check "a cached tarball is reused" grep -q 'cached tailscale_1.106.4_amd64.tgz' <<< "$out"
+else
+  bad "build.sh --cache-dir" "$out"
+fi
+check "cache build matches the download build" test "$SUM1" = "$(sha256sum "$T/dist3/tailscale_xio-v1.106.4-r1.zip" | cut -d' ' -f1)"
+echo garbage > "$CACHE/tailscale_1.106.4_amd64.tgz"
+if bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
+  --version-code 2026120601 --arch x64 --cache-dir "$CACHE" --out "$T/dist4" > /dev/null 2>&1; then
+  bad "a corrupted cache entry is refused"
+else
+  ok "a corrupted cache entry is refused"
+fi
+
 echo "== installer (customize.sh) with migration from magisk-tailscaled"
 OLD=$T/adb/modules/magisk-tailscaled
 mkdir -p "$OLD" "$T/adb/tailscale/tmp" "$T/adb/service.d" "$MODDIR"

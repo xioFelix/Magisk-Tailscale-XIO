@@ -4,11 +4,14 @@
 #
 #   tools/build.sh [--ts-version 1.106.4] [--version v1.106.4-r1]
 #                  [--version-code 2026120601] [--arch arm64[,arm,x64,x86]]
-#                  [--tarball-dir DIR] [--out dist] [--update-json URL]
+#                  [--tarball-dir DIR] [--cache-dir DIR] [--out dist]
+#                  [--update-json URL]
 #
 # Every downloaded tarball is checked against the .sha256 published next to
 # it. --tarball-dir uses local tarballs instead (still checksummed when a
-# .sha256 file is present), which is how the offline tests build.
+# .sha256 file is present), which is how the offline tests build. --cache-dir
+# keeps tarballs between CI runs: what is already there is reused, only the
+# missing ones are downloaded.
 #
 # Copyright (c) 2026 xioFelix. Licensed under the BSD 3-Clause License.
 set -euo pipefail
@@ -24,6 +27,7 @@ VERSION_CODE=
 ARCHES=arm64
 OUT=$ROOT/dist
 TARBALL_DIR=
+CACHE_DIR=
 UPDATE_JSON=${UPDATE_JSON_URL:-https://raw.githubusercontent.com/$REPO/main/update.json}
 DESCRIPTION="Tailscale for rooted Android, tracking official releases. Unofficial, not affiliated with Tailscale Inc."
 
@@ -36,6 +40,7 @@ while [ $# -gt 0 ]; do
     --version-code) VERSION_CODE=$2; shift 2 ;;
     --arch) ARCHES=$2; shift 2 ;;
     --tarball-dir) TARBALL_DIR=$(cd "$2" && pwd); shift 2 ;;
+    --cache-dir) mkdir -p "$2"; CACHE_DIR=$(cd "$2" && pwd); shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     --update-json) UPDATE_JSON=$2; shift 2 ;;
     -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
@@ -87,10 +92,18 @@ for a in "${arch_list[@]}"; do
   if [ -n "$TARBALL_DIR" ]; then
     cp "$TARBALL_DIR/$name.tgz" "$tgz" || die "missing $TARBALL_DIR/$name.tgz"
     [ -f "$TARBALL_DIR/$name.tgz.sha256" ] && cp "$TARBALL_DIR/$name.tgz.sha256" "$tgz.sha256"
+  elif [ -n "$CACHE_DIR" ] && [ -f "$CACHE_DIR/$name.tgz" ] && [ -f "$CACHE_DIR/$name.tgz.sha256" ]; then
+    echo "--> cached $name.tgz"
+    cp "$CACHE_DIR/$name.tgz" "$tgz"
+    cp "$CACHE_DIR/$name.tgz.sha256" "$tgz.sha256"
   else
     echo "--> downloading $name.tgz"
     fetch "$PKGS/$TRACK/$name.tgz" "$tgz" || die "download failed: $PKGS/$TRACK/$name.tgz"
     fetch "$PKGS/$TRACK/$name.tgz.sha256" "$tgz.sha256" || die "checksum download failed"
+    if [ -n "$CACHE_DIR" ]; then
+      cp "$tgz" "$CACHE_DIR/$name.tgz"
+      cp "$tgz.sha256" "$CACHE_DIR/$name.tgz.sha256"
+    fi
   fi
   if [ -f "$tgz.sha256" ]; then
     want=$(awk '{ print $1; exit }' "$tgz.sha256")
