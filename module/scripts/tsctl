@@ -1,0 +1,671 @@
+#!/system/bin/sh
+# shellcheck disable=SC3043 # `local` is supported by both busybox ash and mksh.
+#
+# tsctl - control tool for the Tailscale XIO module.
+#
+# Every front end (boot script, Action button, WebUI, terminal) goes through
+# this script, so anything the WebUI can do can be reproduced from a shell.
+#
+# Copyright (c) 2026 xioFelix. Licensed under the BSD 3-Clause License.
+
+SELF=$0
+case $SELF in
+  /*) ;;
+  */*) SELF=$(cd "${0%/*}" 2> /dev/null && pwd)/${0##*/} ;;
+  *) SELF=$(pwd)/$0 ;;
+esac
+SCRIPT_DIR=${SELF%/*}
+MODDIR=${SCRIPT_DIR%/scripts}
+
+# shellcheck source=module/scripts/common.sh
+. "$SCRIPT_DIR/common.sh"
+
+# Re-run under the root manager's busybox ash so that every applet behaves the
+# same no matter who called us (boot, Magisk console, WebUI, adb shell).
+if [ -z "$TSX_IN_BB" ] && BB=$(find_busybox); then
+  export TSX_IN_BB=1 ASH_STANDALONE=1 TSX_BB="$BB"
+  exec "$BB" sh "$SELF" "$@"
+fi
+BB=${TSX_BB:-}
+is_android && PATH=$PATH:/system/bin:/system/xbin:/vendor/bin
+umask 022
+
+POLL_INTERVAL=${TSX_POLL_INTERVAL:-10}
+
+die() { echo "tsctl: $*" >&2; exit 1; }
+
+# shellcheck disable=SC2046 # self_shell prints "BUSYBOX sh" on purpose
+run_self() { $(self_shell) "$SELF" "$@"; }
+
+# shellcheck disable=SC2046
+run_self_detached() { spawn_detached $(self_shell) "$SELF" "$@"; }
+
+fmt_dur() {
+  local s="$1"
+  if [ "$s" -ge 86400 ]; then printf '%dd%02dh' $((s / 86400)) $((s % 86400 / 3600))
+  elif [ "$s" -ge 3600 ]; then printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60))
+  elif [ "$s" -ge 60 ]; then printf '%dm%02ds' $((s / 60)) $((s % 60))
+  else printf '%ds' "$s"
+  fi
+}
+
+need_binaries() {
+  [ -x "$TAILSCALED" ] && [ -x "$TAILSCALE" ] || die "tailscale binaries missing in $BIN_DIR (reinstall the module)"
+}
+
+need_daemon() {
+  [ -n "$(tailscaled_pid)" ] && return 0
+  echo "tsctl: tailscaled is not running (try: tsctl start)" >&2
+  return 1
+}
+
+usage() {
+  cat << 'EOF'
+Usage: tsctl <command> [args]
+
+Daemon
+  start                 start the supervisor and tailscaled
+  stop                  stop tailscaled (until the next start or reboot)
+  restart               restart tailscaled (applies settings changes)
+  status [--json]       show module, daemon and connection status
+
+Tailscale
+  login [--json]        print a login URL (opens an interactive login)
+  login --authkey-stdin read an auth key from stdin and log in with it
+  logout                log this device out of the tailnet
+  up | down             connect / disconnect without stopping the daemon
+  ip [-4|-6]            print this device's Tailscale addresses
+  ts <args...>          run any tailscale CLI command against this daemon
+
+Module
+  config list|get K|set K V [K V...]|json|path
+  logs [tailscaled|tsctl|login] [lines]   |   logs clear
+  update check [--json] | update apply [VERSION] [--json]
+  rollback              restore the tailscale binaries saved before an update
+  webui                 open the WebUI (WebUI X / KsuWebUIStandalone)
+  doctor                print diagnostics for bug reports
+  version               print module and tailscale versions
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Supervisor
+# ---------------------------------------------------------------------------
+# One long-lived shell loop owns tailscaled: it restarts it with exponential
+# backoff, stops and starts it when the module is disabled or enabled in the
+# root manager, and keeps the description line in the module list current.
+
+sv_state() {
+  [ "$1" = "$SV_STATE" ] && return 0
+  SV_STATE=$1
+  echo "$1" > "$RUN_DIR/state"
+  log_info "state: $1"
+  update_description "$1"
+}
+
+sv_start_child() {
+  local host
+  config_load
+  rotate_file "$TSD_LOG" "$LOG_MAX_KB" copytruncate
+  rm -f "$SOCKET"
+
+  # tailscaled gets its own UTS namespace carrying the device name as hostname
+  # (see device_hostname); nothing outside it changes.
+  host=$(device_hostname)
+  if [ -n "$host" ] && [ -z "$UTS_OK" ]; then
+    if [ -n "$BB" ] && "$BB" unshare -u "$BB" true 2> /dev/null; then
+      UTS_OK=1
+    else
+      UTS_OK=0
+      log_warn "no UTS namespace support; tailscaled will report the kernel hostname"
+    fi
+  fi
+  [ "$UTS_OK" = 1 ] || host=''
+
+  set -- --statedir="$STATE_DIR" --state="$STATE_FILE" --socket="$SOCKET" \
+    --port="$TS_PORT" --tun="$TS_TUN" --verbose="$TS_VERBOSE"
+  [ "$TS_NO_LOGS" = 1 ] && set -- "$@" --no-logs-no-support
+  [ "$TS_SOCKS5" = 1 ] && set -- "$@" --socks5-server="$TS_SOCKS5_ADDR"
+  [ "$TS_HTTP_PROXY" = 1 ] && set -- "$@" --outbound-http-proxy-listen="$TS_HTTP_PROXY_ADDR"
+  if [ -n "$TS_EXTRA_ARGS" ]; then
+    set -f
+    # shellcheck disable=SC2086 # intentional word splitting of validated args
+    set -- "$@" $TS_EXTRA_ARGS
+    set +f
+  fi
+
+  log_info "starting: tailscaled $*${host:+ (hostname $host)}"
+  printf '\n===== %s tsctl: starting tailscaled =====\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$TSD_LOG"
+  (
+    cd "$STATE_DIR" || exit 1
+    unset ASH_STANDALONE TSX_IN_BB TSX_BB
+    export HOME="$STATE_DIR" TMPDIR="$TMP_DIR" TS_LOGS_DIR="$STATE_DIR"
+    if [ -n "$host" ]; then
+      # unshare and sh both exec in place, so the PID stays tailscaled's.
+      # shellcheck disable=SC2016 # expanded by the inner shell
+      exec "$BB" unshare -u "$BB" sh -c '"$0" hostname "$1" && shift && exec "$@"' "$BB" "$host" "$TAILSCALED" "$@"
+    fi
+    exec "$TAILSCALED" "$@"
+  ) >> "$TSD_LOG" 2>&1 &
+  TSD_PID=$!
+  STARTED_AT=$(now)
+  echo "$TSD_PID" > "$RUN_DIR/tailscaled.pid"
+  echo "$STARTED_AT" > "$RUN_DIR/tailscaled.started"
+  echo "$RESTARTS" > "$RUN_DIR/restarts"
+  set_oom_adj "$TSD_PID" -800
+  sv_state starting
+}
+
+sv_stop_child() {
+  [ -n "$TSD_PID" ] || return 0
+  local i=0
+  log_info "stopping tailscaled (pid $TSD_PID): $1"
+  kill -TERM "$TSD_PID" 2> /dev/null
+  while pid_alive "$TSD_PID" && [ $i -lt 15 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  if pid_alive "$TSD_PID"; then
+    log_warn "tailscaled did not exit in time, killing it"
+    kill -KILL "$TSD_PID" 2> /dev/null
+  fi
+  wait "$TSD_PID" 2> /dev/null
+  TSD_PID=
+  rm -f "$RUN_DIR/tailscaled.pid" "$RUN_DIR/tailscaled.started"
+}
+
+sv_shutdown() {
+  trap '' TERM INT HUP
+  [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2> /dev/null
+  sv_stop_child "$1"
+  rm -f "$RUN_DIR/supervisor.pid"
+  sv_state stopped
+  log_info "supervisor exited"
+  exit 0
+}
+
+cmd_supervise() {
+  ensure_dirs
+  config_load
+  escape_cgroup
+  set_oom_adj $$ -800
+  echo $$ > "$RUN_DIR/supervisor.pid"
+
+  TSD_PID='' SV_STATE='' SLEEP_PID='' UTS_OK=''
+  STARTED_AT=0 NEXT_START=0 RESTARTS=0 FAILS=0 BACKOFF=2 TICK=0
+  local rc lived other
+  trap 'sv_shutdown "stop requested"' TERM INT HUP
+  log_info "supervisor started (pid $$, root $(root_impl))"
+
+  while :; do
+    if module_inactive; then
+      sv_stop_child "module disabled in root manager"
+      sv_state disabled
+      BACKOFF=2 FAILS=0 NEXT_START=0
+    elif [ -n "$TSD_PID" ] && pid_alive "$TSD_PID" && pid_cmdline_has "$TSD_PID" "$TAILSCALED"; then
+      sv_state running
+      if [ $(($(now) - STARTED_AT)) -ge 60 ]; then
+        BACKOFF=2 FAILS=0
+      fi
+    else
+      if [ -n "$TSD_PID" ]; then
+        wait "$TSD_PID" 2> /dev/null
+        rc=$?
+        lived=$(($(now) - STARTED_AT))
+        log_warn "tailscaled exited with code $rc after ${lived}s"
+        echo "code $rc after ${lived}s at $(date '+%Y-%m-%d %H:%M:%S')" > "$RUN_DIR/last_exit"
+        TSD_PID=
+        rm -f "$RUN_DIR/tailscaled.pid" "$RUN_DIR/tailscaled.started"
+        if [ "$lived" -lt 60 ]; then
+          FAILS=$((FAILS + 1))
+          NEXT_START=$(($(now) + BACKOFF))
+          BACKOFF=$((BACKOFF * 2))
+          [ $BACKOFF -gt 120 ] && BACKOFF=120
+        else
+          FAILS=0 BACKOFF=2
+          NEXT_START=$(($(now) + 2))
+        fi
+        if [ $FAILS -ge 5 ]; then sv_state crashloop; else sv_state backoff; fi
+      fi
+      if [ "$(now)" -ge "$NEXT_START" ]; then
+        if other=$(foreign_tailscaled); then
+          [ "$SV_STATE" = conflict ] || log_warn "another tailscaled is running ($other); not starting ours"
+          sv_state conflict
+          NEXT_START=$(($(now) + 30))
+        else
+          [ "$STARTED_AT" -gt 0 ] && RESTARTS=$((RESTARTS + 1))
+          sv_start_child
+        fi
+      fi
+    fi
+
+    # Refresh the module description: often right after a start (login and
+    # connection settle then), once a minute after that.
+    TICK=$((TICK + 1))
+    if [ "$SV_STATE" = running ]; then
+      if [ $(($(now) - STARTED_AT)) -lt 180 ] || [ $((TICK % 6)) -eq 0 ]; then
+        update_description running
+      fi
+    fi
+    if [ $((TICK % 360)) -eq 0 ]; then
+      rotate_file "$TSCTL_LOG" "$LOG_MAX_KB"
+      rotate_file "$TSD_LOG" "$LOG_MAX_KB" copytruncate
+    fi
+
+    sleep "$POLL_INTERVAL" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID"
+    SLEEP_PID=
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Daemon commands
+# ---------------------------------------------------------------------------
+
+cmd_boot() {
+  ensure_dirs
+  config_load
+  rm -f "$RUN_DIR/state" "$RUN_DIR/supervisor.pid" "$RUN_DIR/tailscaled.pid" \
+    "$RUN_DIR/tailscaled.started" "$RUN_DIR/login.pid" "$SOCKET"
+  rm -rf "${TMP_DIR:?}"/*
+  rotate_file "$TSCTL_LOG" "$LOG_MAX_KB"
+  rotate_file "$TSD_LOG" "$LOG_MAX_KB" copytruncate
+  log_info "boot: $(prop_get version "$MODDIR/module.prop"), tailscale $(ts_bin_version), root $(root_impl)"
+  if [ ! -x "$TAILSCALED" ]; then
+    log_err "boot: $TAILSCALED missing"
+    return 1
+  fi
+  run_self_detached __supervise
+}
+
+wait_for() { # wait_for SECONDS COMMAND...
+  local n="$1" i=0
+  shift
+  while [ $i -lt "$n" ]; do
+    "$@" && return 0
+    sleep 1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+has_tailscaled() { [ -n "$(tailscaled_pid)" ]; }
+pid_gone() { ! pid_alive "$1"; }
+
+cmd_start() {
+  ensure_dirs
+  need_binaries
+  if module_inactive; then
+    echo "The module is disabled in the root manager; enable it first." >&2
+    return 1
+  fi
+  if [ -z "$(supervisor_pid)" ]; then
+    log_info "start requested"
+    run_self_detached __supervise
+  fi
+  if wait_for 15 has_tailscaled; then
+    echo "tailscaled is running (pid $(tailscaled_pid))"
+  else
+    echo "tailscaled did not come up; state: $(daemon_state). See: tsctl logs" >&2
+    return 1
+  fi
+}
+
+cmd_stop() {
+  local sp tp
+  sp=$(supervisor_pid)
+  if [ -n "$sp" ]; then
+    log_info "stop requested"
+    kill -TERM "$sp" 2> /dev/null
+    wait_for 25 pid_gone "$sp" || kill -KILL "$sp" 2> /dev/null
+  fi
+  # An orphaned tailscaled (supervisor killed hard) is stopped directly.
+  tp=$(tailscaled_pid)
+  if [ -n "$tp" ]; then
+    kill -TERM "$tp" 2> /dev/null
+    wait_for 15 pid_gone "$tp" || kill -KILL "$tp" 2> /dev/null
+  fi
+  rm -f "$RUN_DIR/supervisor.pid" "$RUN_DIR/tailscaled.pid"
+  config_load
+  update_description stopped
+  echo "stopped"
+}
+
+cmd_restart() {
+  cmd_stop > /dev/null
+  cmd_start
+}
+
+auth_url() { ts_cli status --json 2> /dev/null | json_field AuthURL; }
+
+login_json() {
+  printf '{"state":%s,"authUrl":%s,"message":%s}\n' "$(json_str "$1")" "$(json_str "$2")" "$(json_str "$3")"
+}
+
+login_authkey() {
+  local key="$1" json="$2" kf out rc
+  if ! printf '%s' "$key" | grep -Eq '^tskey-[A-Za-z0-9_-]{8,}$'; then
+    [ "$json" = 1 ] && login_json "" "" "invalid auth key"
+    echo "tsctl: invalid auth key" >&2
+    return 2
+  fi
+  kf=$RUN_DIR/authkey.$$
+  (umask 077 && printf '%s' "$key" > "$kf")
+  out=$(timeout 90 "$TAILSCALE" --socket="$SOCKET" login --auth-key="file:$kf" --timeout=60s 2>&1)
+  rc=$?
+  if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'non-default'; then
+    # `tailscale login` wants every customised pref restated. Start the backend
+    # with just the auth key instead, which keeps all existing prefs.
+    log_info "login: auth key via LocalAPI start (existing prefs kept)"
+    out=$(printf '{"AuthKey":"%s"}' "$key" | timeout 30 "$TAILSCALE" --socket="$SOCKET" debug localapi POST start - 2>&1)
+    rc=$?
+    [ $rc -eq 0 ] && { wait_for 30 is_backend_running; rc=$?; }
+  fi
+  rm -f "$kf"
+  log_info "login: auth key login finished with code $rc"
+  if [ "$json" = 1 ]; then
+    login_json "$(backend_state)" "" "$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+  else
+    printf '%s\n' "$out"
+  fi
+  return $rc
+}
+
+is_backend_running() { [ "$(backend_state)" = Running ]; }
+
+cmd_login() {
+  local json=0 mode=interactive key='' bs url lp i fallback=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --json) json=1 ;;
+      --authkey-stdin) mode=authkey; IFS= read -r key || [ -n "$key" ] ;;
+      *) die "login: unknown option $1" ;;
+    esac
+    shift
+  done
+  if ! need_daemon; then
+    [ $json = 1 ] && login_json "" "" "tailscaled is not running"
+    return 1
+  fi
+  if [ $mode = authkey ]; then
+    login_authkey "$key" $json
+    return
+  fi
+
+  bs=$(backend_state)
+  if [ "$bs" = Running ]; then
+    if [ $json = 1 ]; then login_json "$bs" "" "already logged in"; else echo "Already logged in."; fi
+    return 0
+  fi
+
+  url=$(auth_url)
+  if [ -z "$url" ]; then
+    log_info "login: starting interactive login (backend $bs)"
+    (exec "$TAILSCALE" --socket="$SOCKET" login --timeout=600s) > "$RUN_DIR/login.out" 2>&1 &
+    lp=$!
+    echo "$lp" > "$RUN_DIR/login.pid"
+    i=0
+    while [ $i -lt 25 ]; do
+      sleep 1
+      i=$((i + 1))
+      url=$(auth_url)
+      [ -n "$url" ] && break
+      [ "$(backend_state)" = Running ] && break
+      if [ $fallback = 0 ] && ! pid_alive "$lp"; then
+        if grep -q 'non-default' "$RUN_DIR/login.out" 2> /dev/null; then
+          # Same restriction as above: ask the LocalAPI for an interactive
+          # login directly so customised prefs survive.
+          log_info "login: using LocalAPI login-interactive (existing prefs kept)"
+          ts_cli debug localapi POST start '{}' > /dev/null 2>&1
+          ts_cli debug localapi POST login-interactive > /dev/null 2>&1
+          fallback=1
+        else
+          break
+        fi
+      fi
+    done
+  fi
+
+  bs=$(backend_state)
+  if [ $json = 1 ]; then
+    login_json "$bs" "$url" "$(tail -n 2 "$RUN_DIR/login.out" 2> /dev/null | tr '\n' ' ')"
+  elif [ "$bs" = Running ]; then
+    echo "Logged in."
+  elif [ -n "$url" ]; then
+    echo "To log in, open: $url"
+  else
+    echo "No login URL yet (backend: ${bs:-unknown}). Output:" >&2
+    cat "$RUN_DIR/login.out" >&2 2> /dev/null
+    return 1
+  fi
+}
+
+cmd_status() {
+  config_load
+  if [ "$1" = --json ]; then
+    cmd_webui_state
+    return
+  fi
+  local st tp started up ip4 ip6 name bs latest restarts
+  st=$(daemon_state)
+  tp=$(tailscaled_pid)
+  echo "Tailscale XIO $(prop_get version "$MODDIR/module.prop") · root: $(root_impl)"
+  if [ -n "$tp" ]; then
+    started=$(read_pidfile "$RUN_DIR/tailscaled.started")
+    restarts=$(read_pidfile "$RUN_DIR/restarts")
+    up='?'
+    is_uint "$started" && up=$(fmt_dur $(($(now) - started)))
+    printf '  %-10s %s (pid %s, up %s, restarts %s)\n' daemon "$st" "$tp" "$up" "${restarts:-0}"
+    bs=$(backend_state)
+    printf '  %-10s %s\n' backend "${bs:-unknown}"
+    if [ "$bs" = Running ]; then
+      ip4=$(ts_cli ip -4 2> /dev/null | head -n 1)
+      ip6=$(ts_cli ip -6 2> /dev/null | head -n 1)
+      name=$(ts_cli status --json 2> /dev/null | sed -n 's/^		"DNSName": "\(.*\)\.\{0,1\}",$/\1/p' | head -n 1)
+      printf '  %-10s %s\n' ipv4 "$ip4" ipv6 "$ip6" name "${name%.}"
+    elif [ "$bs" = NeedsLogin ]; then
+      printf '  %-10s %s\n' login "run: tsctl login"
+    fi
+    latest=$(ts_cli status --json 2> /dev/null | json_field LatestVersion)
+  else
+    printf '  %-10s %s\n' daemon "$st"
+    [ -f "$RUN_DIR/last_exit" ] && printf '  %-10s %s\n' last-exit "$(cat "$RUN_DIR/last_exit")"
+  fi
+  printf '  %-10s %s%s\n' tailscale "$(ts_bin_version)" "${latest:+ (control reports $latest available)}"
+  if [ "$TS_SOCKS5" = 1 ]; then printf '  %-10s %s\n' socks5 "$TS_SOCKS5_ADDR"; fi
+  if [ "$TS_HTTP_PROXY" = 1 ]; then printf '  %-10s %s\n' http-proxy "$TS_HTTP_PROXY_ADDR"; fi
+  printf '  %-10s %s\n' mode "$TS_TUN" data "$DATA_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# WebUI state: one call returns everything the page needs.
+# ---------------------------------------------------------------------------
+
+cmd_webui_state() {
+  config_load
+  local prop="$MODDIR/module.prop" tp sp status prefs upd started restarts last_exit bkv
+  tp=$(tailscaled_pid)
+  sp=$(supervisor_pid)
+  status=null prefs=null upd=null
+  if [ -n "$tp" ]; then
+    status=$(json_or_null "$(ts_cli status --json 2> /dev/null)")
+    prefs=$(json_or_null "$(ts_cli debug prefs 2> /dev/null)")
+  fi
+  [ -f "$RUN_DIR/update.json" ] && upd=$(json_or_null "$(cat "$RUN_DIR/update.json")")
+  started=$(read_pidfile "$RUN_DIR/tailscaled.started")
+  restarts=$(read_pidfile "$RUN_DIR/restarts")
+  last_exit=$(cat "$RUN_DIR/last_exit" 2> /dev/null)
+  bkv=$(cat "$BACKUP_DIR/bin/VERSION" 2> /dev/null)
+
+  printf '{"module":{"id":"%s","version":%s,"versionCode":%s,"tsVersion":%s,"backupVersion":%s,"root":"%s","modDir":%s,"dataDir":%s,"socket":%s},' \
+    "$MODID" "$(json_str "$(prop_get version "$prop")")" "$(json_num "$(prop_get versionCode "$prop")")" \
+    "$(json_str "$(ts_bin_version)")" "$(json_str "$bkv")" "$(root_impl)" \
+    "$(json_str "$MODDIR")" "$(json_str "$DATA_DIR")" "$(json_str "$SOCKET")"
+  printf '"daemon":{"state":"%s","pid":%s,"supervisorPid":%s,"startedAt":%s,"restarts":%s,"lastExit":%s,"now":%s},' \
+    "$(daemon_state)" "$(json_num "$tp")" "$(json_num "$sp")" "$(json_num "$started")" \
+    "$(json_num "${restarts:-0}")" "$(json_str "$last_exit")" "$(now)"
+  printf '"config":%s,"status":%s,"prefs":%s,"update":%s}\n' "$(config_json)" "$status" "$prefs" "$upd"
+}
+
+# ---------------------------------------------------------------------------
+# Config, logs, misc
+# ---------------------------------------------------------------------------
+
+restart_needed_key() {
+  case $1 in TS_*) return 0 ;; *) return 1 ;; esac
+}
+
+cmd_config() {
+  local sub="${1:-list}" k v needs_restart=0
+  [ $# -gt 0 ] && shift
+  ensure_dirs
+  config_load
+  case $sub in
+    list)
+      for k in $CONFIG_KEYS; do
+        eval "v=\$$k"
+        echo "$k=$v"
+      done ;;
+    get)
+      is_config_key "$1" || die "unknown setting: $1"
+      eval "echo \"\$$1\"" ;;
+    set)
+      [ $# -ge 2 ] || die "usage: tsctl config set KEY VALUE [KEY VALUE ...]"
+      while [ $# -ge 2 ]; do
+        config_set "$1" "$2" || exit 2
+        log_info "config: $1 set"
+        restart_needed_key "$1" && needs_restart=1
+        shift 2
+      done
+      config_load
+      update_description
+      if [ $needs_restart = 1 ]; then
+        echo "saved; run 'tsctl restart' to apply"
+      else
+        echo "saved"
+      fi ;;
+    json) config_json; echo ;;
+    path) echo "$CONF_FILE" ;;
+    *) die "usage: tsctl config list|get|set|json|path" ;;
+  esac
+}
+
+cmd_logs() {
+  local which="${1:-tailscaled}" n="${2:-200}" f
+  case $which in
+    clear)
+      : > "$TSD_LOG"
+      : > "$TSCTL_LOG"
+      rm -f "$TSD_LOG.1" "$TSCTL_LOG.1"
+      echo "logs cleared"
+      return ;;
+    tailscaled) f=$TSD_LOG ;;
+    tsctl) f=$TSCTL_LOG ;;
+    login) f=$RUN_DIR/login.out ;;
+    *) die "usage: tsctl logs [tailscaled|tsctl|login|clear] [lines]" ;;
+  esac
+  is_uint "$n" || n=200
+  [ -f "$f" ] || { echo "(empty)"; return 0; }
+  tail -n "$n" "$f"
+}
+
+cmd_version() {
+  echo "module    $(prop_get version "$MODDIR/module.prop") ($(prop_get versionCode "$MODDIR/module.prop"))"
+  echo "tailscale $(ts_bin_version)"
+}
+
+# Opens the WebUI in a standalone WebUI host app (Magisk has no built-in one).
+cmd_webui() {
+  if pm path com.dergoogler.mmrl.wx > /dev/null 2>&1; then
+    am start -n "com.dergoogler.mmrl.wx/.ui.activity.webui.WebUIActivity" -e MOD_ID "$MODID" > /dev/null 2>&1 &&
+      { echo "WebUI X"; return 0; }
+  fi
+  if pm path io.github.a13e300.ksuwebui > /dev/null 2>&1; then
+    am start -n "io.github.a13e300.ksuwebui/.WebUIActivity" -e id "$MODID" > /dev/null 2>&1 &&
+      { echo "KsuWebUIStandalone"; return 0; }
+  fi
+  return 1
+}
+
+cmd_doctor() {
+  config_load
+  local tp sp
+  tp=$(tailscaled_pid)
+  sp=$(supervisor_pid)
+  echo "== Tailscale XIO doctor =="
+  echo "date        $(date '+%Y-%m-%d %H:%M:%S %z')"
+  echo "module      $(prop_get version "$MODDIR/module.prop") ($(prop_get versionCode "$MODDIR/module.prop")) at $MODDIR"
+  echo "root        $(root_impl); busybox: ${BB:-none}"
+  if is_android; then
+    echo "android     $(getprop ro.build.version.release) (sdk $(getprop ro.build.version.sdk)), $(getprop ro.product.manufacturer) $(getprop ro.product.model)"
+  fi
+  echo "kernel      $(uname -r) $(uname -m)"
+  echo "binaries    tailscale $(ts_bin_version); tailscaled $(timeout 10 "$TAILSCALED" --version 2> /dev/null | head -n 1)"
+  echo "flags       disable=$([ -e "$MODDIR/disable" ] && echo yes || echo no) remove=$([ -e "$MODDIR/remove" ] && echo yes || echo no)"
+  echo "daemon      state=$(daemon_state) supervisor=${sp:-none} tailscaled=${tp:-none}"
+  if [ -n "$sp" ]; then
+    echo "  cgroup    $(tr '\n' ' ' < "/proc/$sp/cgroup" 2> /dev/null)"
+    echo "  selinux   $(cat "/proc/$sp/attr/current" 2> /dev/null | tr -d '\0')"
+  fi
+  local other
+  other=$(foreign_tailscaled "$tp") && echo "CONFLICT    another tailscaled: $other"
+  echo "state file  $([ -s "$STATE_FILE" ] && echo present || echo missing)"
+  echo "socket      $([ -S "$SOCKET" ] && echo present || echo missing) ($SOCKET)"
+  echo "config:"
+  cmd_config list | sed 's/^/  /'
+  if [ -n "$tp" ]; then
+    echo "backend     $(backend_state)"
+    echo "netcheck:"
+    TS_CLI_TIMEOUT=20 ts_cli netcheck 2>&1 | sed 's/^/  /' | head -n 30
+  fi
+  echo "last exit   $(cat "$RUN_DIR/last_exit" 2> /dev/null)"
+  echo "-- tsctl.log (last 20) --"
+  tail -n 20 "$TSCTL_LOG" 2> /dev/null
+  echo "-- tailscaled.log (last 30) --"
+  tail -n 30 "$TSD_LOG" 2> /dev/null
+}
+
+lazy_update() {
+  # shellcheck source=module/scripts/update.sh
+  . "$SCRIPT_DIR/update.sh"
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+  local cmd="${1:-help}"
+  [ $# -gt 0 ] && shift
+  case $cmd in
+    start) cmd_start ;;
+    stop) cmd_stop ;;
+    restart) cmd_restart ;;
+    status) cmd_status "$@" ;;
+    login) cmd_login "$@" ;;
+    logout) need_daemon && ts_cli logout && { config_load; update_description; } ;;
+    up | down)
+      need_daemon || exit 1
+      TS_CLI_TIMEOUT=60 ts_cli "$cmd" "$@"
+      rc=$?
+      config_load
+      update_description
+      exit $rc ;;
+    ip) need_daemon && ts_cli ip "$@" ;;
+    ts | tailscale) exec "$TAILSCALE" --socket="$SOCKET" "$@" ;;
+    config) cmd_config "$@" ;;
+    logs | log) cmd_logs "$@" ;;
+    update) ensure_dirs; lazy_update; cmd_update "$@" ;;
+    rollback) ensure_dirs; lazy_update; cmd_rollback "$@" ;;
+    webui) cmd_webui || { echo "No WebUI app found. Install WebUI X or KsuWebUIStandalone." >&2; exit 1; } ;;
+    webui-state) cmd_webui_state ;;
+    doctor) cmd_doctor ;;
+    version) cmd_version ;;
+    desc) config_load; update_description ;;
+    boot) cmd_boot ;;
+    __supervise) cmd_supervise ;;
+    help | -h | --help) usage ;;
+    *) echo "tsctl: unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

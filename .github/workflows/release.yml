@@ -1,0 +1,84 @@
+name: Release
+
+# Checks pkgs.tailscale.com every 6 hours. When a new stable Tailscale is out,
+# packages it, publishes a GitHub release and updates update.json, which is
+# what makes "Update" show up in Magisk / KernelSU / APatch.
+# Run it by hand with "force" to release module changes without a new
+# Tailscale version, or with a pinned version to (re)package a specific one.
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Release even if the Tailscale version did not change (module-only changes)"
+        type: boolean
+        default: false
+      tailscale_version:
+        description: "Tailscale version to package, e.g. 1.106.4 (empty = latest stable)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Plan
+        id: plan
+        env:
+          FORCE: ${{ inputs.force && 'true' || 'false' }}
+          PIN: ${{ inputs.tailscale_version }}
+        run: bash tools/release.sh plan
+
+      - name: Install test tools
+        if: steps.plan.outputs.release == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static shellcheck
+
+      - name: Test
+        if: steps.plan.outputs.release == 'true'
+        run: sudo -E env "PATH=$PATH" bash tools/test/run-tests.sh
+
+      - name: Build
+        if: steps.plan.outputs.release == 'true'
+        id: build
+        env:
+          TS_VERSION: ${{ steps.plan.outputs.ts_version }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION_CODE: ${{ steps.plan.outputs.version_code }}
+          UPDATE_JSON_URL: ${{ vars.UPDATE_JSON_URL }}
+        run: bash tools/build.sh --ts-version "$TS_VERSION" --version "$VERSION" --version-code "$VERSION_CODE" --arch "${{ vars.BUILD_ARCHES || 'arm64' }}"
+
+      - name: Publish
+        if: steps.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TS_VERSION: ${{ steps.plan.outputs.ts_version }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION_CODE: ${{ steps.plan.outputs.version_code }}
+          ZIP_NAME: ${{ steps.build.outputs.zip_name }}
+          ZIP_URL_PREFIX: ${{ vars.ZIP_URL_PREFIX }}
+        run: |
+          set -euo pipefail
+          prefix=${ZIP_URL_PREFIX:-https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION}
+          bash tools/release.sh finalize "$VERSION" "$VERSION_CODE" "$TS_VERSION" "${prefix%/}/$ZIP_NAME"
+          bash tools/release.sh notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            gh release upload "$VERSION" dist/* --clobber
+          else
+            gh release create "$VERSION" dist/* --title "Tailscale XIO $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add update.json CHANGELOG.md
+          git commit -m "release: $VERSION (Tailscale $TS_VERSION)"
+          git push

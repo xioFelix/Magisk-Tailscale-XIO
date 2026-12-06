@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["update.json", "CHANGELOG.md", "**.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install test tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq busybox-static shellcheck
+
+      - name: Lint and test
+        run: sudo -E env "PATH=$PATH" bash tools/test/run-tests.sh
+
+      - name: Build a test package (latest stable Tailscale)
+        run: bash tools/build.sh --version "v0.0.0-ci.${{ github.run_number }}" --version-code 1
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: tailscale_xio-ci-${{ github.run_number }}
+          path: dist/*.zip

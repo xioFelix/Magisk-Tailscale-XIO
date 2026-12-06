@@ -1,0 +1,3 @@
+#!/system/bin/sh
+# Tailscale XIO: the bundled tailscale CLI, pointed at this module's daemon.
+exec /data/adb/modules/tailscale_xio/bin/tailscale --socket=/data/adb/tailscale_xio/run/tailscaled.sock "$@"

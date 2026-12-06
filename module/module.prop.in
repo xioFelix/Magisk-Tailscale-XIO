@@ -1,0 +1,7 @@
+id=tailscale_xio
+name=Tailscale XIO (Unofficial)
+version=@VERSION@
+versionCode=@VERSION_CODE@
+author=xioFelix
+description=@DESCRIPTION@
+updateJson=@UPDATE_JSON@

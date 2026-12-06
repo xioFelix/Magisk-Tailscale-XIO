@@ -1,0 +1,3 @@
+#!/system/bin/sh
+# Tailscale XIO control tool. Run `tsctl help`.
+exec /system/bin/sh /data/adb/modules/tailscale_xio/scripts/tsctl "$@"
