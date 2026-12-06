@@ -8,6 +8,8 @@
 - Stage migration from magisk-tailscaled without interrupting the existing node. Prepare the switch explicitly and restore the legacy boot path if needed.
 - Require verified HTTPS and a trusted system curl for on-device updates. Serialize service changes and verify recovery before reporting success.
 - Open current and legacy WebUI X activities from Magisk. Add native ARM64 and browser coverage to CI.
+- Colour the WebUI log view by severity (error / warning / throttled / debug), with a left stripe and a level badge per line, and filter chips that show how many lines are errors or warnings.
+- Show `tailscaled` log timestamps in local time. `tailscaled` is a Go program and Android has no `/etc/localtime`, so it logs in UTC while `tsctl` logs in local time; the two used to be hours apart.
 
 ## v1.106.4-r2 (2026-12-06)
 

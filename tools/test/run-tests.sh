@@ -182,12 +182,16 @@ else
 fi
 ZIP=$T/dist/tailscale_xio-v1.106.4-r1.zip
 check "zip contains module.prop and webroot" sh -c "unzip -l '$ZIP' | grep -q ' module.prop$' && unzip -l '$ZIP' | grep -q 'webroot/app.js'"
-check "zip has no module.prop.in" sh -c "! unzip -l '$ZIP' | grep -q module.prop.in"
+# Guard on the listing succeeding: without it a missing zip makes the negated
+# grep pass, and the test reports success for a build that never happened.
+check "zip has no module.prop.in" sh -c "unzip -l '$ZIP' > /dev/null 2>&1 && ! unzip -l '$ZIP' | grep -q module.prop.in"
 check "module.prop rendered" sh -c "unzip -p '$ZIP' module.prop | grep -qx 'versionCode=2026120601'"
-SUM1=$(sha256sum "$ZIP" | cut -d' ' -f1)
+SUM1=$(sha256sum "$ZIP" 2> /dev/null | cut -d' ' -f1)
 SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
   --version-code 2026120601 --arch "$INSTALL_ARCH" --tarball-dir "$TB" --out "$T/dist2" > /dev/null 2>&1
-check "build is reproducible" test "$SUM1" = "$(sha256sum "$T/dist2/tailscale_xio-v1.106.4-r1.zip" | cut -d' ' -f1)"
+SUM2=$(sha256sum "$T/dist2/tailscale_xio-v1.106.4-r1.zip" 2> /dev/null | cut -d' ' -f1)
+# Two empty sums would compare equal, so require a sum to exist first.
+check "build is reproducible" test -n "$SUM1" -a "$SUM1" = "$SUM2"
 
 # --cache-dir is what CI uses to avoid re-downloading the same tarball every run.
 CACHE=$T/cache
@@ -199,7 +203,8 @@ if out=$(SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1
 else
   bad "build.sh --cache-dir" "$out"
 fi
-check "cache build matches the download build" test "$SUM1" = "$(sha256sum "$T/dist3/tailscale_xio-v1.106.4-r1.zip" | cut -d' ' -f1)"
+SUM3=$(sha256sum "$T/dist3/tailscale_xio-v1.106.4-r1.zip" 2> /dev/null | cut -d' ' -f1)
+check "cache build matches the download build" test -n "$SUM1" -a "$SUM1" = "$SUM3"
 echo garbage > "$CACHE/$TEST_PACKAGE.tgz"
 if bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
   --version-code 2026120601 --arch "$INSTALL_ARCH" --cache-dir "$CACHE" --out "$T/dist4" > /dev/null 2>&1; then

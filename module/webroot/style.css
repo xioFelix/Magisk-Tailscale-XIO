@@ -206,11 +206,51 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 .segmented { display: inline-flex; padding: 3px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); }
 .segmented button { border: 0; background: transparent; padding: 6px 14px; border-radius: 8px; cursor: pointer; color: var(--muted); font-weight: 560; }
 .segmented button.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
-.logbox {
-  margin: 10px 0 0; padding: 10px; max-height: 62vh; overflow: auto;
-  background: var(--surface-2); border-radius: 10px; border: 1px solid var(--border);
-  font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere;
+.logbar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+.lchip {
+  display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+  padding: 5px 10px; border-radius: 999px; line-height: 1;
+  background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+  font-size: 12px;
 }
+.lchip b { font-size: 11px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.lchip.active { background: var(--accent-weak); border-color: var(--accent); color: var(--accent); }
+.lchip.active b { color: var(--accent); }
+.lchip.alert:not(.active) { border-color: var(--bad); color: var(--bad); }
+.lchip.alert:not(.active) b { color: var(--bad); }
+
+.logbox {
+  margin: 10px 0 0; padding: 8px 0; max-height: 62vh; overflow: auto;
+  background: var(--surface-2); border-radius: 10px; border: 1px solid var(--border);
+  font: 11.5px/1.5 var(--mono);
+}
+.logline { display: flex; align-items: flex-start; gap: 7px; padding: 1px 10px 1px 8px; border-left: 2px solid transparent; }
+.logline .lvtag {
+  flex: none; width: 30px; margin-top: 1px; border-radius: 4px;
+  font-size: 10px; font-weight: 600; line-height: 1.6; text-align: center;
+  letter-spacing: .03em; color: transparent;
+}
+.logline .lvtext { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
+.logline .lvtext.muted { color: var(--muted); }
+
+.logline.lv-err { border-left-color: var(--bad); }
+.logline.lv-err .lvtag { background: var(--bad-weak); color: var(--bad); }
+.logline.lv-err .lvtext { color: var(--bad); }
+
+.logline.lv-warn { border-left-color: var(--warn); }
+.logline.lv-warn .lvtag { background: var(--warn-weak); color: var(--warn); }
+.logline.lv-warn .lvtext { color: var(--warn); }
+
+.logline.lv-rate .lvtag { background: var(--border); color: var(--muted); }
+.logline.lv-rate .lvtext { color: var(--muted); font-style: italic; }
+
+.logline.lv-debug .lvtag { background: var(--border); color: var(--muted); }
+.logline.lv-debug .lvtext { color: var(--muted); }
+
+.logline.lv-mark { border-left-color: var(--accent); }
+.logline.lv-mark .lvtext { color: var(--accent); font-weight: 600; }
+
+.lognote { margin: 8px 2px 0; font-size: 11.5px; color: var(--muted); }
 
 .linkbox {
   margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--accent-weak);

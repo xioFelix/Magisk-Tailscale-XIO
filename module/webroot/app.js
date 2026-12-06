@@ -74,6 +74,10 @@ const I18N = {
     about_unofficial: '非官方模块，与 Tailscale Inc. 无关。Tailscale 是 Tailscale Inc. 的商标。',
     project: '项目主页', author: '作者', data_dir: '数据目录', root_impl: 'Root 方案', license: '许可证',
     logs_refresh: '刷新', logs_clear: '清空', logs_clear_confirm: '清空 tailscaled 和 tsctl 的日志？',
+    logs_all: '全部', logs_warn: '≥警告', logs_err: '仅错误',
+    logs_empty: '没有这一级别的日志行。',
+    logs_tz: 'tailscaled 的时间戳原本是 UTC，这里已换成本地时间。',
+    logs_legend: '错误', logs_legend_warn: '警告', logs_legend_rate: '被限流重复的提示',
     copied: '已复制', copy_failed: '复制失败', done: '完成', failed: '失败：{0}',
     confirm: '确定', cancel: '取消', invalid: '格式不正确',
     ago_s: '{0} 秒前', ago_m: '{0} 分钟前', ago_h: '{0} 小时前', ago_d: '{0} 天前', never: '从未',
@@ -133,6 +137,10 @@ const I18N = {
     about_unofficial: 'Unofficial module, not affiliated with Tailscale Inc. Tailscale is a trademark of Tailscale Inc.',
     project: 'Project page', author: 'Author', data_dir: 'Data directory', root_impl: 'Root', license: 'License',
     logs_refresh: 'Refresh', logs_clear: 'Clear', logs_clear_confirm: 'Clear the tailscaled and tsctl logs?',
+    logs_all: 'All', logs_warn: 'Warnings+', logs_err: 'Errors only',
+    logs_empty: 'No log lines at this level.',
+    logs_tz: 'tailscaled logs in UTC; timestamps here are shown in local time.',
+    logs_legend: 'Error', logs_legend_warn: 'Warning', logs_legend_rate: 'Repeated line, throttled',
     copied: 'Copied', copy_failed: 'Copy failed', done: 'Done', failed: 'Failed: {0}',
     confirm: 'OK', cancel: 'Cancel', invalid: 'Invalid format',
     ago_s: '{0}s ago', ago_m: '{0}m ago', ago_h: '{0}h ago', ago_d: '{0}d ago', never: 'never',
@@ -309,6 +317,9 @@ const S = {
   loginUrl: '',
   needsRestart: false,
   logs: 'tailscaled',
+  logLines: [],
+  logShown: [],
+  logFilter: 'all',
   filter: '',
 };
 
@@ -658,8 +669,77 @@ function renderSettings() {
   el.innerHTML = tsSection + modSection + acctSection + about;
 }
 
+/* ------------------------------------------------------------------ logs */
+
+// tailscaled 是 Go 程序，而 Android 没有 /etc/localtime，Go 找不到 tzdata，
+// 于是它写进日志的时间戳是 UTC；tsctl 自己写的是本地时间。不换算的话两个日志
+// 差好几个小时、根本对不上。这里把 tailscaled 的行换成本地时间再显示。
+const LOG_TS_RE = /^(\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2}):(\d{2}) /;
+const LOG_RANK = { blank: 0, debug: 0, rate: 1, mark: 2, info: 2, warn: 3, err: 4 };
+const LOG_TAG = { err: 'ERR', warn: 'WARN', rate: 'RATE', debug: 'DBG' };
+const LOG_ERR_RE = /\b(?:fatal|panic|error|failed|failure)\b|connection refused|permission denied|no such file|timed out|deadline exceeded|i\/o timeout/i;
+const LOG_WARN_RE = /\b(?:warn|warning|deprecated|backoff|retrying)\b/i;
+const LOG_DBG_RE = /\bdebug\b/i;
+// tsctl 自己会写 [INFO] / [WARN] / [ERROR]，有显式级别时直接采信，别再猜。
+const LOG_TAG_RE = /\[(TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\]/;
+const LOG_TAG_LEVEL = { TRACE: 'debug', DEBUG: 'debug', INFO: 'info', WARN: 'warn', ERROR: 'err', FATAL: 'err' };
+
+function logLevel(line) {
+  const s = line.trim();
+  if (!s) return 'blank';
+  if (s.startsWith('=====')) return 'mark';
+  // tailscaled 用 [RATELIMIT] 表示"这条已经刷过太多次、先不重复写"。它只是噪音，
+  // 里面往往带着原始错误文本，所以要在错误判断之前拦下来。
+  if (s.includes('[RATELIMIT]')) return 'rate';
+  const tag = LOG_TAG_RE.exec(s);
+  if (tag) return LOG_TAG_LEVEL[tag[1]];
+  if (LOG_ERR_RE.test(s)) return 'err';
+  if (LOG_WARN_RE.test(s)) return 'warn';
+  if (LOG_DBG_RE.test(s)) return 'debug';
+  return 'info';
+}
+
+function logLocalTime(line) {
+  const m = LOG_TS_RE.exec(line);
+  if (!m) return line;
+  const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]));
+  const p = (n) => String(n).padStart(2, '0');
+  const stamp = `${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${stamp} ${line.slice(m[0].length)}`;
+}
+
+function paintLogs() {
+  const box = $('#logbox');
+  const bar = $('#logbar');
+  if (!box || !bar) return;
+
+  const rows = S.logLines.map((raw) => {
+    const text = S.logs === 'tailscaled' ? logLocalTime(raw) : raw;
+    return { text, lv: logLevel(text) };
+  });
+  const atLeast = (min) => rows.filter((r) => LOG_RANK[r.lv] >= min).length;
+
+  const chips = [
+    { id: 'all', label: T('logs_all'), n: rows.length },
+    { id: 'warn', label: T('logs_warn'), n: atLeast(3) },
+    { id: 'err', label: T('logs_err'), n: atLeast(4) },
+  ];
+  bar.innerHTML = chips.map((c) => `<button class="lchip${S.logFilter === c.id ? ' active' : ''}${c.id === 'err' && c.n ? ' alert' : ''}" data-action="logs-filter" data-level="${c.id}">${esc(c.label)}<b>${c.n}</b></button>`).join('');
+
+  const min = S.logFilter === 'err' ? 4 : S.logFilter === 'warn' ? 3 : 0;
+  const shown = rows.filter((r) => LOG_RANK[r.lv] >= min);
+  S.logShown = shown.map((r) => r.text);
+
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  box.innerHTML = shown.length
+    ? shown.map((r) => `<div class="logline lv-${r.lv}"><span class="lvtag">${LOG_TAG[r.lv] || ''}</span><span class="lvtext">${esc(r.text) || '&nbsp;'}</span></div>`).join('')
+    : `<div class="logline lv-info"><span class="lvtag"></span><span class="lvtext muted">${esc(T('logs_empty'))}</span></div>`;
+  box.scrollTop = atBottom ? box.scrollHeight : 0;
+}
+
 async function renderLogs() {
   const el = $('#tab-logs');
+  const tzNote = S.logs === 'tailscaled' ? `<p class="lognote">${esc(T('logs_tz'))}</p>` : '';
   el.innerHTML = `
     <section class="card">
       <div class="field-head">
@@ -672,14 +752,15 @@ async function renderLogs() {
           <button class="icon-btn" data-action="logs-load" aria-label="${esc(T('logs_refresh'))}"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg></button>
         </div>
       </div>
-      <pre class="logbox" id="logbox">…</pre>
+      <div class="logbar" id="logbar"></div>
+      <div class="logbox" id="logbox">…</div>
+      ${tzNote}
       <div class="btn-row">${btn('logs-clear', T('logs_clear'), 'ghost danger')}</div>
     </section>`;
   const r = await run(`logs ${S.logs} 400`, { quiet: true });
-  const box = $('#logbox');
-  if (!box) return;
-  box.textContent = (r.stdout || r.stderr || '').trimEnd() || '(empty)';
-  box.scrollTop = box.scrollHeight;
+  const text = (r.stdout || r.stderr || '').replace(/\s+$/, '');
+  S.logLines = text ? text.split('\n') : [];
+  paintLogs();
 }
 
 /* ---------------------------------------------------------------- actions */
@@ -804,7 +885,8 @@ const actions = {
   },
   async 'logs-which'(el) { S.logs = el.dataset.which; await renderLogs(); },
   'logs-load': () => renderLogs(),
-  'logs-copy': () => copyText($('#logbox')?.textContent || ''),
+  'logs-filter'(el) { S.logFilter = el.dataset.level; paintLogs(); },
+  'logs-copy': () => copyText(S.logShown.join('\n')),
   async 'logs-clear'() {
     if (!(await confirmDialog(T('logs_clear'), `<p>${esc(T('logs_clear_confirm'))}</p>`, { danger: true }))) return;
     await run('logs clear', { ok: T('done') });
