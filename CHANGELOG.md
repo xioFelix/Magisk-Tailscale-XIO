@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## v1.106.4-r3 (2026-12-06)
+
+- Tailscale 1.106.4 ([release notes](https://tailscale.com/changelog))
 - Stage migration from magisk-tailscaled without interrupting the existing node. Prepare the switch explicitly and restore the legacy boot path if needed.
 - Require verified HTTPS and a trusted system curl for on-device updates. Serialize service changes and verify recovery before reporting success.
 - Open current and legacy WebUI X activities from Magisk. Add native ARM64 and browser coverage to CI.
