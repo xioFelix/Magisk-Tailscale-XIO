@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## v1.106.4-r4 (2026-12-06)
+
+- Tailscale 1.106.4 ([release notes](https://tailscale.com/changelog))
 - Colour the WebUI log view by severity (error / warning / throttled / debug), with a left stripe and a level badge per line, and filter chips that show how many lines are errors or warnings.
 - Show `tailscaled` log timestamps in local time. `tailscaled` is a Go program and Android has no `/etc/localtime`, so it logs in UTC while `tsctl` logs in local time; the two used to be hours apart.
 - Split the README into an English default (`README.md`) and a Chinese translation (`README.zh-CN.md`), with a language switcher on both.

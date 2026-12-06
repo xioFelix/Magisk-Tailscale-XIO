@@ -1,6 +1,6 @@
 {
-  "version": "v1.106.4-r3",
-  "versionCode": 2026120603,
-  "zipUrl": "https://github.com/xioFelix/Magisk-Tailscale-XIO/releases/download/v1.106.4-r3/tailscale_xio-v1.106.4-r3.zip",
+  "version": "v1.106.4-r4",
+  "versionCode": 2026120604,
+  "zipUrl": "https://github.com/xioFelix/Magisk-Tailscale-XIO/releases/download/v1.106.4-r4/tailscale_xio-v1.106.4-r4.zip",
   "changelog": "https://raw.githubusercontent.com/xioFelix/Magisk-Tailscale-XIO/main/CHANGELOG.md"
 }
