@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Offline test suite: shellcheck plus functional tests of tsctl, the
 # installer and the uninstaller against mock tailscale binaries, all under
-# busybox ash like on a device. Needs: bash, busybox, python3, shellcheck.
+# busybox ash like on a device. Needs: bash, busybox, python3, openssl, shellcheck.
 #
 # Copyright (c) 2026 xioFelix. Licensed under the BSD 3-Clause License.
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 BB=$(command -v busybox) || { echo "busybox is required" >&2; exit 1; }
+case $(uname -m) in
+  aarch64 | arm64) INSTALL_ARCH=arm64 TARBALL_ARCH=arm64 ;;
+  armv[5-8]*) INSTALL_ARCH=arm TARBALL_ARCH=arm ;;
+  x86_64 | amd64) INSTALL_ARCH=x64 TARBALL_ARCH=amd64 ;;
+  i?86 | x86) INSTALL_ARCH=x86 TARBALL_ARCH=386 ;;
+  *) echo "unsupported test architecture: $(uname -m)" >&2; exit 1 ;;
+esac
 PASS=0 FAIL=0
 T=$(mktemp -d)
 HTTP_PID=
@@ -52,7 +59,7 @@ foreign_binary() { # foreign_binary PATH
 }
 
 echo "== shellcheck"
-SC_FILES=(module/scripts/tsctl module/scripts/common.sh module/scripts/update.sh module/customize.sh
+SC_FILES=(module/scripts/tsctl module/scripts/common.sh module/scripts/update.sh module/scripts/migration.sh module/customize.sh
   module/service.sh module/action.sh module/uninstall.sh module/system/bin/tailscale module/system/bin/tsctl)
 if command -v shellcheck > /dev/null; then
   if out=$(cd "$ROOT" && shellcheck -s sh -x "${SC_FILES[@]}" 2>&1) &&
@@ -66,7 +73,7 @@ else
 fi
 
 echo "== syntax under busybox ash"
-for f in module/scripts/tsctl module/scripts/common.sh module/scripts/update.sh module/customize.sh \
+for f in module/scripts/tsctl module/scripts/common.sh module/scripts/update.sh module/scripts/migration.sh module/customize.sh \
   module/service.sh module/action.sh module/uninstall.sh; do
   check "ash -n $f" "$BB" sh -n "$ROOT/$f"
 done
@@ -88,9 +95,11 @@ make_mocks() {
 #!/bin/sh
 # mock tailscaled $v
 sock=
+state=
 for a in "\$@"; do
   case \$a in
     --socket=*) sock=\${a#--socket=} ;;
+    --state=*) state=\${a#--state=} ;;
     --version) echo "$v"; exit 0 ;;
   esac
 done
@@ -99,6 +108,7 @@ echo "\$*" > "\$MOCK_DIR/tailscaled.args"
 echo "$v" > "\$MOCK_DIR/daemon_version"
 cat /proc/sys/kernel/hostname > "\$MOCK_DIR/hostname"
 echo "mock tailscaled $v starting (HOME=\$HOME)"
+[ ! -f "\$MOCK_DIR/state.$v" ] || cp "\$MOCK_DIR/state.$v" "\$state"
 if [ -n "$crash" ] || [ -f "\$MOCK_DIR/crash" ]; then echo "mock: crash"; exit 3; fi
 : > "\$sock"
 trap 'echo "mock tailscaled: TERM"; rm -f "\$sock"; exit 0' TERM INT
@@ -116,6 +126,7 @@ if [ ! -e "\$sock" ] || ! kill -0 "\$p" 2>/dev/null; then echo "failed to connec
 bs=\$(cat "\$MOCK_DIR/backend" 2>/dev/null || echo Running)
 url=\$(cat "\$MOCK_DIR/authurl" 2>/dev/null)
 dv=\$(cat "\$MOCK_DIR/daemon_version")
+[ ! -f "\$MOCK_DIR/backend.\$dv" ] || bs=\$(cat "\$MOCK_DIR/backend.\$dv")
 case \$cmd in
   status)
     printf '{\n\t"Version": "%s-tmock",\n\t"BackendState": "%s",\n\t"AuthURL": "%s",\n\t"TailscaleIPs": [\n\t\t"100.64.0.1",\n\t\t"fd7a:115c:a1e0::1"\n\t],\n\t"Self": {\n\t\t"ID": "n0",\n\t\t"HostName": "mock",\n\t\t"DNSName": "mock.tail0.ts.net.",\n\t\t"TailscaleIPs": [\n\t\t\t"100.64.0.1"\n\t\t]\n\t},\n\t"Health": [],\n\t"Peer": {},\n\t"ClientVersion": {\n\t\t"LatestVersion": "9.9.9"\n\t}\n}\n' "\$dv" "\$bs" "\$url" ;;
@@ -157,12 +168,14 @@ EOF
 
 # Build a real module zip from fake tarballs, then "install" it like Magisk does.
 TB=$T/tarballs
-make_mocks "$TB/tailscale_1.106.4_amd64" 1.106.4
-(cd "$TB" && tar -czf tailscale_1.106.4_amd64.tgz tailscale_1.106.4_amd64 && sha256sum tailscale_1.106.4_amd64.tgz > tailscale_1.106.4_amd64.tgz.sha256)
+TEST_PACKAGE=tailscale_1.106.4_$TARBALL_ARCH
+make_mocks "$TB/$TEST_PACKAGE" 1.106.4
+printf 'License fixture\n' > "$TB/$TEST_PACKAGE/LICENSE"
+(cd "$TB" && tar -czf "$TEST_PACKAGE.tgz" "$TEST_PACKAGE" && sha256sum "$TEST_PACKAGE.tgz" > "$TEST_PACKAGE.tgz.sha256")
 
 echo "== build"
 if out=$(SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
-  --version-code 2026120601 --arch x64 --tarball-dir "$TB" --out "$T/dist" 2>&1); then
+  --version-code 2026120601 --arch "$INSTALL_ARCH" --tarball-dir "$TB" --out "$T/dist" 2>&1); then
   ok "build.sh produced a zip"
 else
   bad "build.sh" "$out"
@@ -173,23 +186,23 @@ check "zip has no module.prop.in" sh -c "! unzip -l '$ZIP' | grep -q module.prop
 check "module.prop rendered" sh -c "unzip -p '$ZIP' module.prop | grep -qx 'versionCode=2026120601'"
 SUM1=$(sha256sum "$ZIP" | cut -d' ' -f1)
 SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
-  --version-code 2026120601 --arch x64 --tarball-dir "$TB" --out "$T/dist2" > /dev/null 2>&1
+  --version-code 2026120601 --arch "$INSTALL_ARCH" --tarball-dir "$TB" --out "$T/dist2" > /dev/null 2>&1
 check "build is reproducible" test "$SUM1" = "$(sha256sum "$T/dist2/tailscale_xio-v1.106.4-r1.zip" | cut -d' ' -f1)"
 
 # --cache-dir is what CI uses to avoid re-downloading the same tarball every run.
 CACHE=$T/cache
 mkdir -p "$CACHE"
-cp "$TB/tailscale_1.106.4_amd64.tgz" "$TB/tailscale_1.106.4_amd64.tgz.sha256" "$CACHE/"
+cp "$TB/$TEST_PACKAGE.tgz" "$TB/$TEST_PACKAGE.tgz.sha256" "$CACHE/"
 if out=$(SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
-  --version-code 2026120601 --arch x64 --cache-dir "$CACHE" --out "$T/dist3" 2>&1); then
-  check "a cached tarball is reused" grep -q 'cached tailscale_1.106.4_amd64.tgz' <<< "$out"
+  --version-code 2026120601 --arch "$INSTALL_ARCH" --cache-dir "$CACHE" --out "$T/dist3" 2>&1); then
+  check "a cached tarball is reused" grep -q "cached $TEST_PACKAGE.tgz" <<< "$out"
 else
   bad "build.sh --cache-dir" "$out"
 fi
 check "cache build matches the download build" test "$SUM1" = "$(sha256sum "$T/dist3/tailscale_xio-v1.106.4-r1.zip" | cut -d' ' -f1)"
-echo garbage > "$CACHE/tailscale_1.106.4_amd64.tgz"
+echo garbage > "$CACHE/$TEST_PACKAGE.tgz"
 if bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
-  --version-code 2026120601 --arch x64 --cache-dir "$CACHE" --out "$T/dist4" > /dev/null 2>&1; then
+  --version-code 2026120601 --arch "$INSTALL_ARCH" --cache-dir "$CACHE" --out "$T/dist4" > /dev/null 2>&1; then
   bad "a corrupted cache entry is refused"
 else
   ok "a corrupted cache entry is refused"
@@ -197,6 +210,7 @@ fi
 
 echo "== installer (customize.sh) with migration from magisk-tailscaled"
 OLD=$T/adb/modules/magisk-tailscaled
+export TSX_DATA_DIR=$DATA TSX_ADB_DIR=$T/adb INSTALL_ARCH
 mkdir -p "$OLD" "$T/adb/tailscale/tmp" "$T/adb/service.d" "$MODDIR"
 echo "id=magisk-tailscaled" > "$OLD/module.prop"
 echo '{"old":"state-v1"}' > "$T/adb/tailscale/tmp/tailscaled.state"
@@ -209,18 +223,45 @@ ui_print() { echo "$1"; }
 abort() { echo "$1"; exit 1; }
 set_perm() { chmod "$4" "$1"; }
 set_perm_recursive() { find "$1" -type d -exec chmod "$4" {} +; find "$1" -type f -exec chmod "$5" {} +; }
-MODPATH=$1 ARCH=x64 API=34 BOOTMODE=true MAGISK_VER=28.1 MAGISK_VER_CODE=28100
+cp() {
+  if [ "$MOCK_COPY_FAILURE" = 1 ]; then
+    case $1 in "$TSX_ADB_DIR"/tailscale/*tailscaled.state) return 1 ;; esac
+  fi
+  command cp "$@"
+}
+MODPATH=$1 ARCH=$INSTALL_ARCH API=34 BOOTMODE=true MAGISK_VER=28.1 MAGISK_VER_CODE=28100
 . "$MODPATH/customize.sh"
 echo "INSTALL-DONE"
 EOF
-out=$(TSX_DATA_DIR=$DATA TSX_ADB_DIR=$T/adb LANG=C "$BB" sh "$T/installer.sh" "$MODDIR" 2>&1)
+if out=$(MOCK_COPY_FAILURE=1 LANG=C "$BB" sh "$T/installer.sh" "$MODDIR" 2>&1); then
+  bad "failed migration copy aborts installation" "$out"
+else
+  check "failed migration copy aborts installation" grep -q 'Could not stage migration' <<< "$out"
+fi
+check "failed migration leaves legacy module untouched" test ! -e "$OLD/remove" -a ! -e "$OLD/disable" -a -f "$T/adb/service.d/tailscaled_service.sh"
+(cd "$MODDIR" && unzip -q -o "$ZIP" -x 'META-INF/*')
+out=$(LANG=C "$BB" sh "$T/installer.sh" "$MODDIR" 2>&1)
 check "installer completed" grep -q INSTALL-DONE <<< "$out"
-check "binaries moved to bin/" test -x "$MODDIR/bin/tailscaled" -a ! -d "$MODDIR/bin/x64"
+check "binaries moved to bin/" test -x "$MODDIR/bin/tailscaled" -a ! -d "$MODDIR/bin/$INSTALL_ARCH"
+check "installed ABI recorded" grep -qx "$INSTALL_ARCH" "$MODDIR/bin/ARCH"
 check "default settings created" test -f "$DATA/config/settings.conf"
-check "newest old state migrated" grep -q state-v2 "$DATA/state/tailscaled.state"
+check "newest old state staged" grep -q state-v2 "$DATA/migration/legacy.state"
+check "staged install keeps the legacy boot script live" test -f "$T/adb/service.d/tailscaled_service.sh" -a ! -e "$OLD/remove" -a ! -e "$OLD/disable"
+check "staged install skips system overlays" test -f "$MODDIR/skip_mount"
+tsctl() { "$BB" sh "$MODDIR/scripts/tsctl" "$@"; }
+out=$(tsctl status)
+check "status reports pending migration" grep -q 'migration-pending' <<< "$out"
+out=$(tsctl start 2>&1)
+check "start is blocked until migration is prepared" grep -q 'legacy migration is staged' <<< "$out"
+check "prepare migration" tsctl migrate prepare
+check "newest old state copied" grep -q state-v2 "$DATA/state/tailscaled.state"
 check "state file is 0600" test "$(stat -c %a "$DATA/state/tailscaled.state")" = 600
-check "old module flagged for removal" test -f "$OLD/remove"
-check "old boot script moved away" test ! -e "$T/adb/service.d/tailscaled_service.sh" -a -f "$DATA/migration/tailscaled_service.sh"
+check "old module disabled but retained" test -f "$OLD/disable" -a ! -e "$OLD/remove"
+check "old boot script parked" test ! -e "$T/adb/service.d/tailscaled_service.sh" -a -f "$DATA/migration/legacy-service.sh"
+check "prepare is idempotent" tsctl migrate prepare
+check "restore migration" tsctl migrate restore
+check "restore re-enables old module and boot script" test ! -e "$OLD/disable" -a -f "$T/adb/service.d/tailscaled_service.sh" -a -f "$MODDIR/skip_mount"
+check "migration can be prepared again" tsctl migrate prepare
 echo 'TS_VERBOSE="2"' > "$DATA/config/settings.conf"
 (cd "$MODDIR" && unzip -q -o "$ZIP" -x 'META-INF/*' && TSX_DATA_DIR=$DATA TSX_ADB_DIR=$T/adb LANG=C "$BB" sh "$T/installer.sh" "$MODDIR") > /dev/null 2>&1
 check "reinstall keeps user settings" grep -qx 'TS_VERBOSE="2"' "$DATA/config/settings.conf"
@@ -232,8 +273,7 @@ sed -i 's/^TS_VERBOSE=.*/TS_VERBOSE="0"/' "$DATA/config/settings.conf"
 # tsctl
 # ---------------------------------------------------------------------------
 
-export MOCK_DIR=$MOCK TSX_DATA_DIR=$DATA TSX_POLL_INTERVAL=1 TSX_HEALTH_TIMEOUT=12 TSX_HOSTNAME=test-phone LANG=C
-tsctl() { "$BB" sh "$MODDIR/scripts/tsctl" "$@"; }
+export MOCK_DIR=$MOCK TSX_POLL_INTERVAL=1 TSX_HEALTH_TIMEOUT=12 TSX_HOSTNAME=test-phone LANG=C
 desc() { sed -n 's/^description=//p' "$MODDIR/module.prop"; }
 json_ok() { python3 -c 'import json,sys; json.load(sys.stdin)'; }
 jq_get() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {'d': d}))" "$1"; }
@@ -255,6 +295,8 @@ else
 fi
 check "sanitize_hostname matches the old module" test "$("$BB" sh -c ". '$MODDIR/scripts/common.sh'; sanitize_hostname 'OnePlus-PLK110 Pro_5G (CN)'")" = "oneplus-plk110-pro-5g-cn"
 check "start is idempotent" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' start | grep -q running"
+out=$(flock "$DATA/operation.lock" "$BB" sh "$MODDIR/scripts/tsctl" restart 2>&1)
+check "restart is refused under the operation lock" grep -q 'another daemon or update operation' <<< "$out"
 check "description shows connected" wait_until 5 sh -c "sed -n 's/^description=//p' '$MODDIR/module.prop' | grep -q 'Connected · 100.64.0.1'"
 state=$(tsctl webui-state)
 check "webui-state is valid JSON" json_ok <<< "$state"
@@ -329,31 +371,76 @@ check "down / up" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' down && grep -qx Stopp
 echo "== quick update and rollback"
 PK=$T/pkgs
 mkdir -p "$PK/stable"
-make_mocks "$PK/build/tailscale_1.200.0_amd64" 1.200.0
-make_mocks "$PK/build/tailscale_1.300.0_amd64" 1.300.0 crash
-(cd "$PK/build" && for v in 1.200.0 1.300.0; do tar -czf "../stable/tailscale_${v}_amd64.tgz" "tailscale_${v}_amd64"; done)
-(cd "$PK/stable" && for v in 1.200.0 1.300.0; do sha256sum "tailscale_${v}_amd64.tgz" > "tailscale_${v}_amd64.tgz.sha256"; done)
-echo '{"TarballsVersion":"1.200.0","Tarballs":{"amd64":"tailscale_1.200.0_amd64.tgz"}}' > "$PK/stable/index.html"
-PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-(cd "$PK" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 > /dev/null 2>&1) &
+make_mocks "$PK/build/tailscale_1.200.0_$TARBALL_ARCH" 1.200.0
+make_mocks "$PK/build/tailscale_1.300.0_$TARBALL_ARCH" 1.300.0 crash
+for v in 1.200.0 1.300.0; do
+  name=tailscale_${v}_$TARBALL_ARCH
+  tar -czf "$PK/stable/$name.tgz" -C "$PK/build" "$name"
+  (cd "$PK/stable" && sha256sum "$name.tgz" > "$name.tgz.sha256")
+done
+echo '{"TarballsVersion":"1.200.0"}' > "$PK/stable/index.html"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -addext 'subjectAltName=IP:127.0.0.1' -out "$PK/cert.pem" -keyout "$PK/key.pem" > /dev/null 2>&1
+python3 - "$PK" > "$PK/server.log" 2>&1 <<'PY' &
+import functools
+import http.server
+import pathlib
+import ssl
+import sys
+
+directory = pathlib.Path(sys.argv[1])
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
+server.socket = context.wrap_socket(server.socket, server_side=True)
+(directory / "port").write_text(str(server.server_port) + "\n")
+server.serve_forever()
+PY
 HTTP_PID=$!
-wait_until 10 curl -fs "http://127.0.0.1:$PORT/stable/" > /dev/null
-export TSX_PKGS_BASE=http://127.0.0.1:$PORT
+wait_until 10 test -s "$PK/port"
+PORT=$(cat "$PK/port")
+export TSX_PKGS_BASE=https://127.0.0.1:$PORT
+out=$(TSX_PKGS_BASE=http://127.0.0.1:$PORT tsctl update check --json 2> /dev/null)
+check "plain HTTP is refused" test "$(jq_get "d['tlsVerified'] or d['available']" <<< "$out")" = False
+out=$(tsctl update check --json 2> /dev/null)
+check "untrusted TLS certificate is refused" test "$(jq_get "d['tlsVerified'] or d['available']" <<< "$out")" = False
+export CURL_CA_BUNDLE=$PK/cert.pem
 out=$(tsctl update check --json)
 check "update check finds 1.200.0" test "$(jq_get "str(d['available']) + d['latest']" <<< "$out")" = "True1.200.0"
+check "trusted TLS download is confirmed" test "$(jq_get "d['tlsVerified']" <<< "$out")" = True
+mkdir "$DATA/backup/update-pending"
+out=$(tsctl update apply --json | tail -n 1)
+check "backup commit failure blocks updates" grep -q 'could not record a complete backup' <<< "$out"
+check "old daemon restarted after backup commit failure" grep -qx 1.106.4 "$MOCK/daemon_version"
+rmdir "$DATA/backup/update-pending"
 out=$(tsctl update apply --json 2>&1 | tail -n 1)
 check "quick update succeeds" test "$(jq_get "d['ok']" <<< "$out")" = True
 check "new daemon runs 1.200.0" wait_until 10 grep -qx 1.200.0 "$MOCK/daemon_version"
-check "backup kept" grep -qx 1.106.4 "$DATA/backup/bin/VERSION"
+check "backup kept" grep -qx 1.106.4 "$DATA/backup/$(cat "$DATA/backup/current")/VERSION"
 check "description shows the new version" wait_until 5 sh -c "sed -n 's/^description=//p' '$MODDIR/module.prop' | grep -q 'Tailscale 1.200.0'"
 out=$(tsctl rollback --json | tail -n 1)
 check "rollback" test "$(jq_get "d['ok']" <<< "$out")" = True
 check "daemon back on 1.106.4" wait_until 10 grep -qx 1.106.4 "$MOCK/daemon_version"
+echo NeedsLogin > "$MOCK/backend.1.200.0"
+echo 'changed state' > "$MOCK/state.1.200.0"
+out=$(tsctl update apply 1.200.0 --json 2>&1 | tail -n 1)
+check "an online node must return online" grep -q 'restored and verified 1.106.4' <<< "$out"
+check "automatic recovery restores state" grep -q state-v2 "$DATA/state/tailscaled.state"
+rm -f "$MOCK/backend.1.200.0" "$MOCK/state.1.200.0"
 out=$(tsctl update apply 1.300.0 --json 2>&1 | tail -n 1)
 check "a broken update is reported" test "$(jq_get "d['ok']" <<< "$out")" = False
 check "and rolled back automatically" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.106.4"
 check "daemon healthy after auto-rollback" wait_until 15 sh -c "grep -qx 1.106.4 '$MOCK/daemon_version' && grep -qx running '$DATA/run/state'"
-echo 0000000000000000000000000000000000000000000000000000000000000000 > "$PK/stable/tailscale_1.200.0_amd64.tgz.sha256"
+tsctl update apply 1.200.0 >/dev/null
+tsctl stop >/dev/null
+echo 'online state' > "$DATA/backup/update-pending"
+out=$(tsctl start 2>&1)
+check "interrupted update blocks startup" grep -q 'interrupted update' <<< "$out"
+out=$(tsctl rollback --json)
+check "interrupted update can be restored" test "$(jq_get "d['ok']" <<< "$out")" = True
+check "recovery marker cleared after verification" test ! -e "$DATA/backup/update-pending"
+echo 0000000000000000000000000000000000000000000000000000000000000000 > "$PK/stable/tailscale_1.200.0_$TARBALL_ARCH.tgz.sha256"
 out=$(tsctl update apply 1.200.0 --json 2>&1 | tail -n 1)
 check "checksum mismatch refused" test "$(jq_get "d['message']" <<< "$out")" = "checksum mismatch"
 check "binaries untouched after refusal" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.106.4"

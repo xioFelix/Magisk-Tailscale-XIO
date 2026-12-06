@@ -3,3 +3,4 @@ webui-shots/
 __pycache__/
 .DS_Store
 .workbuddy-ai/
+.cache/

@@ -34,11 +34,22 @@ POLL_INTERVAL=${TSX_POLL_INTERVAL:-10}
 
 die() { echo "tsctl: $*" >&2; exit 1; }
 
-# shellcheck disable=SC2046 # self_shell prints "BUSYBOX sh" on purpose
-run_self() { $(self_shell) "$SELF" "$@"; }
+run_self_detached() (
+  exec 9>&-
+  # shellcheck disable=SC2046
+  spawn_detached $(self_shell) "$SELF" "$@"
+)
 
-# shellcheck disable=SC2046
-run_self_detached() { spawn_detached $(self_shell) "$SELF" "$@"; }
+with_operation_lock() (
+  ensure_dirs || die "could not prepare the module data directory"
+  command -v flock > /dev/null 2>&1 || die "flock is required for daemon and update operations"
+  exec 9>> "$DATA_DIR/operation.lock" || die "could not open the operation lock"
+  flock -n 9 || die "another daemon or update operation is in progress"
+  # BusyBox timeouts can briefly retain an inherited descriptor after the
+  # command returns. Explicitly release the lock when the operation ends.
+  trap 'flock -u 9' EXIT
+  "$@"
+)
 
 fmt_dur() {
   local s="$1"
@@ -50,7 +61,9 @@ fmt_dur() {
 }
 
 need_binaries() {
-  [ -x "$TAILSCALED" ] && [ -x "$TAILSCALE" ] || die "tailscale binaries missing in $BIN_DIR (reinstall the module)"
+  if [ ! -x "$TAILSCALED" ] || [ ! -x "$TAILSCALE" ]; then
+    die "tailscale binaries missing in $BIN_DIR (reinstall the module)"
+  fi
 }
 
 need_daemon() {
@@ -82,6 +95,9 @@ Module
   logs [tailscaled|tsctl|login] [lines]   |   logs clear
   update check [--json] | update apply [VERSION] [--json]
   rollback              restore the tailscale binaries saved before an update
+  migrate status        show the legacy migration stage
+  migrate prepare       prepare the next reboot to use XIO
+  migrate restore       restore the legacy boot behavior, then reboot
   webui                 open the WebUI (WebUI X / KsuWebUIStandalone)
   doctor                print diagnostics for bug reports
   version               print module and tailscale versions
@@ -146,7 +162,7 @@ sv_start_child() {
       exec "$BB" unshare -u "$BB" sh -c '"$0" hostname "$1" && shift && exec "$@"' "$BB" "$host" "$TAILSCALED" "$@"
     fi
     exec "$TAILSCALED" "$@"
-  ) >> "$TSD_LOG" 2>&1 &
+  ) >> "$TSD_LOG" 2>&1 8>&- &
   TSD_PID=$!
   STARTED_AT=$(now)
   echo "$TSD_PID" > "$RUN_DIR/tailscaled.pid"
@@ -185,7 +201,10 @@ sv_shutdown() {
 }
 
 cmd_supervise() {
-  ensure_dirs
+  ensure_dirs || return 1
+  migration_pending && return 0
+  exec 8>> "$DATA_DIR/supervisor.lock" || return 1
+  flock -n 8 || return 0
   config_load
   escape_cgroup
   set_oom_adj $$ -800
@@ -264,8 +283,20 @@ cmd_supervise() {
 # ---------------------------------------------------------------------------
 
 cmd_boot() {
-  ensure_dirs
+  [ -z "$(supervisor_pid)" ] || return 0
   config_load
+  if migration_pending; then
+    update_description migration-pending
+    return 0
+  fi
+  if [ -f "$UPDATE_PENDING" ]; then
+    log_err "boot: interrupted update; run tsctl rollback"
+    update_description recovery-required
+    return 1
+  fi
+  if has_tailscaled; then
+    cmd_stop > /dev/null || return 1
+  fi
   rm -f "$RUN_DIR/state" "$RUN_DIR/supervisor.pid" "$RUN_DIR/tailscaled.pid" \
     "$RUN_DIR/tailscaled.started" "$RUN_DIR/login.pid" "$SOCKET"
   rm -rf "${TMP_DIR:?}"/*
@@ -294,7 +325,7 @@ has_tailscaled() { [ -n "$(tailscaled_pid)" ]; }
 pid_gone() { ! pid_alive "$1"; }
 
 cmd_start() {
-  ensure_dirs
+  migration_pending && die "legacy migration is staged; run 'tsctl migrate prepare' when ready"
   need_binaries
   if module_inactive; then
     echo "The module is disabled in the root manager; enable it first." >&2
@@ -318,13 +349,19 @@ cmd_stop() {
   if [ -n "$sp" ]; then
     log_info "stop requested"
     kill -TERM "$sp" 2> /dev/null
-    wait_for 25 pid_gone "$sp" || kill -KILL "$sp" 2> /dev/null
+    if ! wait_for 25 pid_gone "$sp"; then
+      kill -KILL "$sp" 2> /dev/null
+      wait_for 5 pid_gone "$sp" || return 1
+    fi
   fi
   # An orphaned tailscaled (supervisor killed hard) is stopped directly.
   tp=$(tailscaled_pid)
   if [ -n "$tp" ]; then
     kill -TERM "$tp" 2> /dev/null
-    wait_for 15 pid_gone "$tp" || kill -KILL "$tp" 2> /dev/null
+    if ! wait_for 15 pid_gone "$tp"; then
+      kill -KILL "$tp" 2> /dev/null
+      wait_for 5 pid_gone "$tp" || return 1
+    fi
   fi
   rm -f "$RUN_DIR/supervisor.pid" "$RUN_DIR/tailscaled.pid"
   config_load
@@ -333,8 +370,12 @@ cmd_stop() {
 }
 
 cmd_restart() {
-  cmd_stop > /dev/null
-  cmd_start
+  cmd_stop > /dev/null && cmd_start
+}
+
+run_daemon_command() {
+  [ ! -f "$UPDATE_PENDING" ] || die "an interrupted update needs 'tsctl rollback' first"
+  "$@"
 }
 
 auth_url() { ts_cli status --json 2> /dev/null | json_field AuthURL; }
@@ -496,7 +537,8 @@ cmd_webui_state() {
   started=$(read_pidfile "$RUN_DIR/tailscaled.started")
   restarts=$(read_pidfile "$RUN_DIR/restarts")
   last_exit=$(cat "$RUN_DIR/last_exit" 2> /dev/null)
-  bkv=$(cat "$BACKUP_DIR/bin/VERSION" 2> /dev/null)
+  local backup
+  backup=$(active_backup) && bkv=$(cat "$backup/VERSION" 2> /dev/null)
 
   printf '{"module":{"id":"%s","version":%s,"versionCode":%s,"tsVersion":%s,"backupVersion":%s,"root":"%s","modDir":%s,"dataDir":%s,"socket":%s},' \
     "$MODID" "$(json_str "$(prop_get version "$prop")")" "$(json_num "$(prop_get versionCode "$prop")")" \
@@ -575,14 +617,26 @@ cmd_version() {
   echo "tailscale $(ts_bin_version)"
 }
 
-# Opens the WebUI in a standalone WebUI host app (Magisk has no built-in one).
+# Some versions of am print an error but still return success.
+launch_webui() {
+  local result
+  result=$(am start -n "$1" -e "$2" "$MODID" 2>&1) || return 1
+  case $result in *Error:* | *Exception*) return 1 ;; esac
+}
+
+# Opens the WebUI in a standalone WebUI host app.
 cmd_webui() {
-  if pm path com.dergoogler.mmrl.wx > /dev/null 2>&1; then
-    am start -n "com.dergoogler.mmrl.wx/.ui.activity.webui.WebUIActivity" -e MOD_ID "$MODID" > /dev/null 2>&1 &&
-      { echo "WebUI X"; return 0; }
+  local wx=com.dergoogler.mmrl.wx
+  if pm path "$wx" > /dev/null 2>&1; then
+    if launch_webui "$wx/.ui.webui.activity.ExistingProcessWebUIActivity" MODULE_ID ||
+      launch_webui "$wx/.ui.webui.activity.NewProcessWebUIActivity" MODULE_ID ||
+      launch_webui "$wx/.ui.activity.webui.WebUIActivity" MOD_ID; then
+      echo "WebUI X"
+      return 0
+    fi
   fi
   if pm path io.github.a13e300.ksuwebui > /dev/null 2>&1; then
-    am start -n "io.github.a13e300.ksuwebui/.WebUIActivity" -e id "$MODID" > /dev/null 2>&1 &&
+    launch_webui "io.github.a13e300.ksuwebui/.WebUIActivity" id &&
       { echo "KsuWebUIStandalone"; return 0; }
   fi
   return 1
@@ -606,7 +660,7 @@ cmd_doctor() {
   echo "daemon      state=$(daemon_state) supervisor=${sp:-none} tailscaled=${tp:-none}"
   if [ -n "$sp" ]; then
     echo "  cgroup    $(tr '\n' ' ' < "/proc/$sp/cgroup" 2> /dev/null)"
-    echo "  selinux   $(cat "/proc/$sp/attr/current" 2> /dev/null | tr -d '\0')"
+    echo "  selinux   $(tr -d '\0' 2> /dev/null < "/proc/$sp/attr/current")"
   fi
   local other
   other=$(foreign_tailscaled "$tp") && echo "CONFLICT    another tailscaled: $other"
@@ -637,9 +691,9 @@ main() {
   local cmd="${1:-help}"
   [ $# -gt 0 ] && shift
   case $cmd in
-    start) cmd_start ;;
-    stop) cmd_stop ;;
-    restart) cmd_restart ;;
+    start) with_operation_lock run_daemon_command cmd_start ;;
+    stop) with_operation_lock cmd_stop ;;
+    restart) with_operation_lock run_daemon_command cmd_restart ;;
     status) cmd_status "$@" ;;
     login) cmd_login "$@" ;;
     logout) need_daemon && ts_cli logout && { config_load; update_description; } ;;
@@ -655,13 +709,17 @@ main() {
     config) cmd_config "$@" ;;
     logs | log) cmd_logs "$@" ;;
     update) ensure_dirs; lazy_update; cmd_update "$@" ;;
-    rollback) ensure_dirs; lazy_update; cmd_rollback "$@" ;;
+    rollback) lazy_update; with_operation_lock cmd_rollback "$@" ;;
+    migrate)
+      # shellcheck source=module/scripts/migration.sh
+      . "$SCRIPT_DIR/migration.sh"
+      case ${1:-status} in status) cmd_migrate "$@" ;; *) with_operation_lock cmd_migrate "$@" ;; esac ;;
     webui) cmd_webui || { echo "No WebUI app found. Install WebUI X or KsuWebUIStandalone." >&2; exit 1; } ;;
     webui-state) cmd_webui_state ;;
     doctor) cmd_doctor ;;
     version) cmd_version ;;
     desc) config_load; update_description ;;
-    boot) cmd_boot ;;
+    boot) with_operation_lock cmd_boot ;;
     __supervise) cmd_supervise ;;
     help | -h | --help) usage ;;
     *) echo "tsctl: unknown command: $cmd" >&2; usage >&2; exit 2 ;;

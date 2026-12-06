@@ -8,7 +8,7 @@ runs them on a phone. Saves screenshots to the directory given as argv[1].
 Needs: playwright (python) with Chromium, busybox, bash.
 Copyright (c) 2026 xioFelix. Licensed under the BSD 3-Clause License.
 """
-import json
+import atexit
 import os
 import pathlib
 import shutil
@@ -35,8 +35,10 @@ shutil.copytree(ROOT / "module", moddir)
     .replace("@VERSION@", "v1.106.4-r1").replace("@VERSION_CODE@", "2026120601")
     .replace("@DESCRIPTION@", "test").replace("@UPDATE_JSON@", "https://example.invalid/update.json"))
 mock.mkdir()
-subprocess.run(["bash", "-c", f"source <(sed -n '/^make_mocks() {{/,/^}}/p' '{ROOT}/tools/test/run-tests.sh'); "
-                f"make_mocks '{moddir}/bin' 1.106.4"], check=True)
+script = (ROOT / "tools/test/run-tests.sh").read_text()
+body = script.split("\nmake_mocks() {", 1)[1].split("\n}\n", 1)[0]
+subprocess.run(["bash", "-c", 'make_mocks() {' + body + '\n}\nmake_mocks "$1" 1.106.4',
+                "webui-test", str(moddir / "bin")], check=True)
 
 env = dict(os.environ, MOCK_DIR=str(mock), TSX_DATA_DIR=str(data), TSX_POLL_INTERVAL="1",
            LANG=os.environ.get("TEST_LANG", "zh_CN.UTF-8"))
@@ -57,7 +59,13 @@ def tsctl(*args):
     return subprocess.run([BB, "sh", f"{moddir}/scripts/tsctl", *args], capture_output=True, text=True, env=env)
 
 
-tsctl("start")
+@atexit.register
+def cleanup():
+    tsctl("stop")
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+tsctl("start").check_returncode()
 time.sleep(2)
 
 BRIDGE = """
@@ -139,6 +147,24 @@ with sync_playwright() as pw:
             page.click("[data-action=start]")
             page.wait_for_selector("[data-action=down]", timeout=40000)
             expect(page.inner_text(".status-title") == "已连接", "start from the WebUI")
+
+            tsctl("stop").check_returncode()
+            migration = data / "migration"
+            migration.mkdir()
+            phase = migration / "phase"
+            phase.write_text("pending\n")
+            page.click("[data-action=refresh]")
+            page.wait_for_function("document.querySelector('.status-title')?.textContent === '等待迁移'")
+            expect(page.locator("[data-action=start]").count() == 0, "staged migration hides daemon start")
+            phase.unlink()
+
+            recovery = data / "backup" / "update-pending"
+            recovery.write_text("online state\n")
+            page.click("[data-action=refresh]")
+            page.wait_for_function("document.querySelector('.status-title')?.textContent === '更新需要恢复'")
+            expect(page.locator("[data-action=start]").count() == 0, "interrupted update hides daemon start")
+            recovery.unlink()
+            tsctl("start").check_returncode()
         expect(not errors, f"[{scheme}] no page errors {errors}")
         ctx.close()
 
@@ -157,7 +183,5 @@ with sync_playwright() as pw:
     ctx.close()
     browser.close()
 
-tsctl("stop")
-shutil.rmtree(tmp, ignore_errors=True)
 print(f"\n{len(failures)} failure(s); screenshots in {OUT}")
 sys.exit(1 if failures else 0)

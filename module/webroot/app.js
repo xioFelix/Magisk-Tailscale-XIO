@@ -24,6 +24,8 @@ const I18N = {
     preview: '预览模式：没有检测到 KernelSU WebUI 接口，下面是示例数据。',
     load_failed: '读取状态失败', retry: '重试',
     st_stopped: '已停止', st_disabled: '模块已停用', st_conflict: '检测到其他 tailscaled',
+    st_migration: '等待迁移', sub_migration: '旧模块继续运行。备份并按项目说明准备切换。',
+    st_recovery: '更新需要恢复', sub_recovery: '恢复备份的版本后，再启动 Tailscale。',
     st_crashloop: 'tailscaled 反复崩溃', st_backoff: 'tailscaled 已退出，正在重试',
     st_starting: '正在启动', st_connected: '已连接', st_needs_login: '需要登录',
     st_machine_auth: '等待管理员批准', st_disconnected: '已断开', st_connecting: '正在连接',
@@ -43,10 +45,9 @@ const I18N = {
     health: '健康检查', proxies: '本地代理',
     versions: '版本', module: '模块', tailscale: 'Tailscale', latest_control: '最新版本（控制面通知）',
     latest_pkgs: '最新版本（{0}）', check_update: '检查更新', quick_update: '快速更新到 {0}',
-    rollback_to: '回滚到 {0}', up_to_date: '已是最新版本', update_hint: '推荐通过 root 管理器更新模块获取新版本；快速更新只替换 Tailscale 二进制，不需要重启手机。',
+    rollback_to: '回滚到 {0}', up_to_date: '已是最新版本', update_hint: '推荐通过 root 管理器更新模块。快更需要系统 curl 和可验证的 HTTPS 连接。',
     update_confirm_title: '快速更新 Tailscale',
     update_confirm_body: '将下载官方 {0} 的静态二进制，校验 SHA-256 后替换并重启 tailscaled。新版本启动失败会自动回滚。',
-    update_tls_warn: '当前只能用 busybox wget 下载，它不校验 TLS 证书，完整性只依赖官方发布的 SHA-256。更稳妥的方式是等模块的正式更新。',
     updating: '正在下载并更新，请不要关闭页面…',
     rollback_confirm: '恢复更新前的 Tailscale {0} 并重启 tailscaled？',
     devices_search: '搜索设备名、IP、系统', this_device: '本机', online_count: '在线 {0} / 共 {1}',
@@ -82,6 +83,8 @@ const I18N = {
     preview: 'Preview mode: no KernelSU WebUI bridge found, showing sample data.',
     load_failed: 'Could not read the status', retry: 'Retry',
     st_stopped: 'Stopped', st_disabled: 'Module disabled', st_conflict: 'Another tailscaled is running',
+    st_migration: 'Migration pending', sub_migration: 'The legacy module stays active. Back up its state and follow the project migration instructions.',
+    st_recovery: 'Update needs recovery', sub_recovery: 'Restore the saved version before starting Tailscale.',
     st_crashloop: 'tailscaled keeps crashing', st_backoff: 'tailscaled exited, retrying',
     st_starting: 'Starting', st_connected: 'Connected', st_needs_login: 'Login required',
     st_machine_auth: 'Waiting for approval', st_disconnected: 'Disconnected', st_connecting: 'Connecting',
@@ -101,10 +104,9 @@ const I18N = {
     health: 'Health', proxies: 'Local proxies',
     versions: 'Versions', module: 'Module', tailscale: 'Tailscale', latest_control: 'Latest (from control)',
     latest_pkgs: 'Latest ({0})', check_update: 'Check for updates', quick_update: 'Quick update to {0}',
-    rollback_to: 'Roll back to {0}', up_to_date: 'Up to date', update_hint: 'Module updates through the root manager are the recommended path. Quick update swaps only the Tailscale binaries, no reboot needed.',
+    rollback_to: 'Roll back to {0}', up_to_date: 'Up to date', update_hint: 'Update the module through your root manager. Quick update requires system curl and verified HTTPS.',
     update_confirm_title: 'Quick update Tailscale',
     update_confirm_body: 'Downloads the official {0} static binaries, verifies the SHA-256, swaps them and restarts tailscaled. A failed start rolls back automatically.',
-    update_tls_warn: 'Only busybox wget is available, which does not verify TLS certificates; integrity rests on the published SHA-256 alone. A regular module update is the safer path.',
     updating: 'Downloading and updating, keep this page open…',
     rollback_confirm: 'Restore Tailscale {0} from before the update and restart tailscaled?',
     devices_search: 'Search name, IP or OS', this_device: 'This device', online_count: '{0} online / {1} total',
@@ -338,6 +340,8 @@ function overall(d) {
     stopped: ['muted', 'st_stopped', 'sub_stopped'],
     disabled: ['muted', 'st_disabled', 'sub_disabled'],
     conflict: ['bad', 'st_conflict', 'sub_conflict'],
+    'migration-pending': ['warn', 'st_migration', 'sub_migration'],
+    'recovery-required': ['bad', 'st_recovery', 'sub_recovery'],
     crashloop: ['bad', 'st_crashloop', 'sub_crashloop'],
     backoff: ['warn', 'st_backoff', ''],
     starting: ['accent', 'st_starting', ''],
@@ -434,7 +438,7 @@ function renderOverview() {
   if (running && bs === 'Running') buttons.push(btn('down', T('disconnect'), 'grow'));
   if (running && bs === 'Stopped') buttons.push(btn('up', T('connect'), 'primary grow'));
   if (['crashloop', 'backoff', 'conflict'].includes(ds)) buttons.push(btn('goto-logs', T('view_logs'), 'grow'));
-  if (ds !== 'stopped' && ds !== 'disabled') {
+  if (!['stopped', 'disabled', 'migration-pending', 'recovery-required'].includes(ds)) {
     buttons.push(btn('restart', T('restart'), 'ghost'));
     buttons.push(btn('stop', T('stop'), 'ghost danger'));
   }
@@ -512,7 +516,9 @@ function versionCard(d) {
   if (u && u.latest) rows.push(kvRow(T('latest_pkgs', u.track), u.available ? u.latest : `${u.latest} · ${T('up_to_date')}`, { mono: true }));
   if (u && u.error) rows.push(`<p class="small" style="color:var(--bad)">${esc(u.error)}</p>`);
   const buttons = [btn('check-update', T('check_update'))];
-  if (u && u.available) buttons.push(btn('apply-update', T('quick_update', u.latest), 'primary'));
+  if (u?.available && u.tlsVerified && !['disabled', 'migration-pending', 'recovery-required'].includes(d.daemon.state)) {
+    buttons.push(btn('apply-update', T('quick_update', u.latest), 'primary'));
+  }
   if (m.backupVersion) buttons.push(btn('rollback', T('rollback_to', m.backupVersion), 'ghost'));
   return `<section class="card">
     <h3>${esc(T('versions'))}</h3>
@@ -753,8 +759,8 @@ const actions = {
   },
   async 'apply-update'() {
     const u = S.data?.update;
-    if (!u?.latest || !verGt(u.latest, S.data.module.tsVersion)) return;
-    const body = `<p>${esc(T('update_confirm_body', u.latest))}</p>${u.tlsVerified ? '' : `<p style="color:var(--warn)">${esc(T('update_tls_warn'))}</p>`}`;
+    if (!u?.tlsVerified || !u.latest || !verGt(u.latest, S.data.module.tsVersion)) return;
+    const body = `<p>${esc(T('update_confirm_body', u.latest))}</p>`;
     if (!(await confirmDialog(T('update_confirm_title'), body))) return;
     busy(T('updating'));
     const r = await run(`update apply ${q(u.latest)} --json`, { timeout: 900000, quiet: true });
@@ -895,7 +901,7 @@ const Mock = {
     if (arg === 'down') { s.status.BackendState = 'Stopped'; return ok(); }
     if (arg === 'up') { s.status.BackendState = 'Running'; return ok(); }
     if (arg.startsWith('logs')) return ok(`2026-12-06 12:00:00 [INFO] supervisor started (pid 4240, root magisk)\n2026-12-06 12:00:00 [INFO] starting: tailscaled --statedir=/data/adb/${MODID}/state ...\n2026-12-06 12:00:01 [INFO] state: running`);
-    if (arg.startsWith('update check')) { s.update = { current: '1.106.4', latest: '1.108.0', track: 'stable', available: true, checkedAt: s.daemon.now, downloader: 'busybox wget', tlsVerified: false, error: '' }; return ok(JSON.stringify(s.update)); }
+    if (arg.startsWith('update check')) { s.update = { current: '1.106.4', latest: '1.108.0', track: 'stable', available: true, checkedAt: s.daemon.now, downloader: 'curl', tlsVerified: true, error: '' }; return ok(JSON.stringify(s.update)); }
     if (arg.startsWith('update apply')) { s.module.backupVersion = s.module.tsVersion; s.module.tsVersion = '1.108.0'; s.update = null; return ok('{"ok":true,"message":"updated 1.106.4 -> 1.108.0","version":"1.108.0"}'); }
     if (arg.startsWith('rollback')) { s.module.tsVersion = s.module.backupVersion; s.module.backupVersion = ''; return ok('{"ok":true,"message":"rolled back"}'); }
     if (arg.startsWith('ts set')) {

@@ -57,7 +57,9 @@ fi
 : "${VERSION:=v$TS_VERSION-dev}"
 : "${VERSION_CODE:=$(date -u +%Y%m%d)00}"
 [[ $VERSION =~ ^v[0-9A-Za-z.+-]+$ ]] || die "bad module version: '$VERSION'"
-[[ $VERSION_CODE =~ ^[0-9]{1,10}$ ]] && [ "$VERSION_CODE" -le 2147483647 ] || die "bad versionCode: '$VERSION_CODE'"
+if [[ ! $VERSION_CODE =~ ^[0-9]{1,10}$ ]] || [ "$VERSION_CODE" -gt 2147483647 ]; then
+  die "bad versionCode: '$VERSION_CODE'"
+fi
 [[ $UPDATE_JSON =~ ^https://[^[:space:]|]+$ ]] || die "bad update JSON URL: '$UPDATE_JSON'"
 
 # Magisk's $ARCH names -> Tailscale tarball suffixes.
@@ -75,9 +77,11 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 STAGE=$WORK/stage
 mkdir -p "$STAGE" "$OUT"
+OUT=$(cd "$OUT" && pwd)
 
 echo "==> Tailscale XIO $VERSION ($VERSION_CODE), Tailscale $TS_VERSION, arch: $ARCHES"
 cp -a "$ROOT/module/." "$STAGE/"
+find "$STAGE" -name .DS_Store -type f -delete
 rm -f "$STAGE/module.prop.in"
 sed -e "s|@VERSION@|$VERSION|" -e "s|@VERSION_CODE@|$VERSION_CODE|" \
   -e "s|@DESCRIPTION@|$DESCRIPTION|" -e "s|@UPDATE_JSON@|$UPDATE_JSON|" \
@@ -140,7 +144,7 @@ if grep -rIl $'\r' "$STAGE" --exclude-dir=bin > /dev/null 2>&1; then
   die "CRLF line endings found: $(grep -rIl $'\r' "$STAGE" --exclude-dir=bin | tr '\n' ' ')"
 fi
 for f in module.prop customize.sh service.sh action.sh uninstall.sh scripts/tsctl scripts/common.sh \
-  scripts/update.sh webroot/index.html META-INF/com/google/android/update-binary; do
+  scripts/update.sh scripts/migration.sh webroot/index.html META-INF/com/google/android/update-binary; do
   [ -f "$STAGE/$f" ] || die "missing $f"
 done
 
@@ -150,11 +154,13 @@ find "$STAGE" -type d -exec chmod 0755 {} +
 find "$STAGE" -type f -exec chmod 0644 {} +
 find "$STAGE/bin" "$STAGE/scripts" "$STAGE/system/bin" -type f -exec chmod 0755 {} +
 chmod 0755 "$STAGE"/*.sh "$STAGE/META-INF/com/google/android/update-binary"
-find "$STAGE" -exec touch -h -d "@$EPOCH" {} +
+TOUCH_DATE=$(date -u -d "@$EPOCH" +%Y%m%d%H%M.%S 2> /dev/null ||
+  date -u -r "$EPOCH" +%Y%m%d%H%M.%S)
+TZ=UTC find "$STAGE" -exec touch -h -t "$TOUCH_DATE" {} +
 
 ZIP_NAME=tailscale_xio-$VERSION.zip
 rm -f "$OUT/$ZIP_NAME"
-(cd "$STAGE" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | zip -q -X -9 -@ "$OUT/$ZIP_NAME")
+(cd "$STAGE" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | TZ=UTC zip -q -X -9 -@ "$OUT/$ZIP_NAME")
 (cd "$OUT" && sha256sum "$ZIP_NAME" > "$ZIP_NAME.sha256")
 
 echo "==> $OUT/$ZIP_NAME ($(du -h "$OUT/$ZIP_NAME" | cut -f1))"

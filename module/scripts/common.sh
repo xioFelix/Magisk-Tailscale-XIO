@@ -18,6 +18,7 @@ MODID=tailscale_xio
 # Persistent data lives outside the module directory so that module updates and
 # reinstalls never touch the node identity. TSX_DATA_DIR exists for tests only.
 DATA_DIR=${TSX_DATA_DIR:-/data/adb/$MODID}
+ADB_DIR=${TSX_ADB_DIR:-/data/adb}
 CONF_DIR=$DATA_DIR/config
 CONF_FILE=$CONF_DIR/settings.conf
 STATE_DIR=$DATA_DIR/state
@@ -26,6 +27,8 @@ RUN_DIR=$DATA_DIR/run
 LOG_DIR=$DATA_DIR/logs
 TMP_DIR=$DATA_DIR/tmp
 BACKUP_DIR=$DATA_DIR/backup
+MIGRATION_DIR=$DATA_DIR/migration
+UPDATE_PENDING=$BACKUP_DIR/update-pending
 
 BIN_DIR=$MODDIR/bin
 TAILSCALE=$BIN_DIR/tailscale
@@ -43,7 +46,7 @@ DEFAULT_DESC="Tailscale for rooted Android, tracking official releases. Unoffici
 
 now() { date +%s; }
 
-is_android() { [ -f /system/build.prop ]; }
+is_android() { [ -f /system/build.prop ] || [ -x /system/bin/getprop ]; }
 
 # Locate the root manager's busybox. Prints its path.
 find_busybox() {
@@ -91,13 +94,58 @@ t() { if is_zh; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
 ensure_dirs() {
   local d
   for d in "$DATA_DIR" "$CONF_DIR" "$STATE_DIR" "$RUN_DIR" "$LOG_DIR" "$TMP_DIR" "$BACKUP_DIR"; do
-    [ -d "$d" ] || mkdir -p "$d"
+    [ -d "$d" ] || mkdir -p "$d" || return 1
   done
   # The state file holds the node's private keys.
   chmod 0700 "$DATA_DIR" "$STATE_DIR" 2>/dev/null
 }
 
 module_inactive() { [ -e "$MODDIR/disable" ] || [ -e "$MODDIR/remove" ]; }
+
+migration_phase() { cat "$MIGRATION_DIR/phase" 2> /dev/null; }
+migration_pending() { [ "$(migration_phase)" = pending ]; }
+
+# A temporary file in the destination directory keeps the previous file intact
+# if the source changes during the copy or the write fails.
+copy_checked() {
+  local source="$1" target="$2" tmp
+  [ ! -d "$target" ] || return 1
+  tmp=$(mktemp "$target.XXXXXX") || return 1
+  if [ -s "$source" ] && cp "$source" "$tmp" && cmp -s "$source" "$tmp" && chmod 0600 "$tmp" &&
+    mv -f "$tmp" "$target"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+write_atomic() { # PATH LINE
+  local tmp
+  [ ! -d "$1" ] || return 1
+  tmp=$(mktemp "$1.XXXXXX") || return 1
+  if printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# Releases before the transactional updater leave a real backup/bin directory.
+active_backup() {
+  local name
+  name=$(cat "$BACKUP_DIR/current" 2> /dev/null)
+  if [ "$name" = none ]; then
+    return 1
+  fi
+  if [ -z "$name" ]; then
+    name=bin
+  fi
+  case $name in bin | bin.??????)
+    case $name in */*) return 1 ;; esac
+    [ -s "$BACKUP_DIR/$name/VERSION" ] && printf '%s\n' "$BACKUP_DIR/$name" ;;
+  *) return 1 ;;
+  esac
+}
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -418,6 +466,8 @@ backend_state() {
 # stopped | disabled | starting | running | backoff | crashloop | conflict
 daemon_state() {
   if module_inactive; then echo disabled; return; fi
+  if migration_pending; then echo migration-pending; return; fi
+  if [ -f "$UPDATE_PENDING" ] && [ -z "$(supervisor_pid)" ]; then echo recovery-required; return; fi
   if [ -z "$(supervisor_pid)" ]; then echo stopped; return; fi
   local s=''
   [ -f "$RUN_DIR/state" ] && read -r s < "$RUN_DIR/state"
@@ -443,6 +493,8 @@ status_text() {
     backoff) echo "⚠️ $(t 'tailscaled 已退出，正在重试' 'tailscaled exited, retrying')" ;;
     crashloop) echo "❌ $(t 'tailscaled 反复崩溃，请查看日志' 'tailscaled keeps crashing, check the logs')" ;;
     conflict) echo "⚠️ $(t '检测到其他 tailscaled 进程（旧模块？），已暂停' 'Another tailscaled is running (old module?), paused')" ;;
+    migration-pending) echo "⏸️ $(t '旧模块仍在使用，等待迁移' 'Legacy module is still in use; migration is pending')" ;;
+    recovery-required) echo "⚠️ $(t '快更中断，请运行 tsctl rollback' 'Quick update interrupted; run tsctl rollback')" ;;
     disabled) echo "⏸️ $(t '模块已停用' 'Module disabled')" ;;
     stopped) echo "⏹️ $(t '已停止' 'Stopped')" ;;
     *) echo "$st" ;;

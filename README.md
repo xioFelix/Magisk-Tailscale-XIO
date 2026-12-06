@@ -14,7 +14,7 @@
 - **快速更新**：在手机上直接替换 Tailscale 二进制并重启服务，不用重启手机。新版本启动失败会自动回滚。
 - **图形界面（WebUI）**：显示状态、IP 和设备列表，支持登录（链接或 Auth Key）、出口节点、子网路由、本地代理、模块设置、查看日志、检查更新。
 - **命令行**：`tsctl`，图形界面能做的事情都能用它完成。
-- **从 magisk-tailscaled 迁移**：安装时会复制旧模块的登录状态，节点身份和 100.x 地址保持不变，不用重新登录。旧模块会在重启后自动移除。
+- **从 magisk-tailscaled 迁移**：安装先暂存状态，旧模块继续运行。确认切换后，可以用迁移命令恢复旧模块的开机行为。
 - **状态显示**：root 管理器的模块描述里会显示实时状态，例如「✅ 已连接 · 100.x.x.x · Tailscale 1.106.4」。
 - **设备名**：Android 内核的主机名是 `localhost`。模块让 tailscaled 在独立的 UTS 命名空间里使用「厂商-型号」作为主机名，和旧模块的上报方式一致，所以迁移后机器名和 MagicDNS 名称保持不变。系统其他部分不受影响。
 
@@ -22,15 +22,33 @@
 
 1. 从 [Releases](../../releases/latest) 下载 `tailscale_xio-v*.zip`。
 2. 在 Magisk / KernelSU / APatch 里安装 zip，然后重启手机。
-3. 如果之前装过 magisk-tailscaled，登录状态会自动迁移过来，重启后旧模块会被移除。
-4. 如果是全新安装，打开图形界面登录，或者运行 `su -c tsctl login`。
+3. 全新安装时，打开图形界面登录，或者运行 `su -c 'tsctl login'`。已有 magisk-tailscaled 的设备按下面的迁移步骤操作。
 
 目前发布 arm64 和 32 位 arm 版本。需要 x64 或 x86 版本的话，可以在仓库变量 `BUILD_ARCHES` 里加上对应架构，例如 `arm64,arm,x64`。
+
+### 从 magisk-tailscaled 迁移
+
+1. 在独立位置保存旧模块的完整安装包、`/data/adb/tailscale/tailscaled.state`、`/data/adb/tailscale/settings.sh` 和旧开机脚本（如存在）。状态文件含私钥。记下原节点的地址、MagicDNS 名称和正在使用的私有子网。
+2. 安装 XIO 并重启。旧模块继续提供服务，XIO 显示「等待迁移」。此时先为切换后的手机 App 准备所需的代理分流。
+3. 准备切换时在手机终端执行下列命令，然后重启。XIO 会先核对状态副本，再停用旧模块的开机路径，同时保留旧模块。
+
+```sh
+su -c '/system/bin/sh /data/adb/modules/tailscale_xio/scripts/tsctl migrate prepare'
+```
+
+4. 检查 `tsctl status` 为 `Running`，核对节点地址、名称和实际服务端口，再验证手机 App 所需的每条子网。验收后可在 root 管理器中移除旧模块。
+5. 如果需要回到旧模块，在旧模块仍保留时执行下列命令并重启。该命令恢复旧开机脚本，并让 XIO 回到等待迁移状态。旧模块已移除时，请用旧安装包和独立备份恢复。
+
+```sh
+su -c '/system/bin/sh /data/adb/modules/tailscale_xio/scripts/tsctl migrate restore'
+```
+
+旧模块的内核 TUN 路由不会随节点状态复制。迁移后访问接受的子网时，保持「接受子网路由」开启，并把对应的网段加入本地代理分流。
 
 ## 图形界面
 
 - **KernelSU / APatch**：在模块列表里点本模块的 WebUI。
-- **Magisk**：Magisk 自己不显示模块网页界面。先安装 [WebUI X](https://github.com/MMRLApp/WebUI-X-Portable/releases) 或 [KsuWebUIStandalone](https://github.com/5ec1cff/KsuWebUIStandalone/releases)，然后点模块卡片上的「操作」按钮打开。
+- **Magisk**：安装 WebUI 宿主后，从宿主的模块列表打开本模块，也可以点 Magisk 模块卡片的「操作」。 [WebUI X](https://github.com/MMRLApp/WebUI-X-Portable/releases) · [KsuWebUIStandalone](https://github.com/5ec1cff/KsuWebUIStandalone/releases)
 
 ## 命令行
 
@@ -78,7 +96,7 @@ su -c tailscale status      # 已指向本模块守护进程的官方 CLI
   ],
   "route": {
     "rules": [
-      { "ip_cidr": ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], "outbound": "tailnet" }
+      { "ip_cidr": ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], "action": "route", "outbound": "tailnet" }
     ]
   }
 }
@@ -89,7 +107,7 @@ MagicDNS 名称（`*.ts.net`）只有在 sing-box 能拿到域名时（开启嗅
 ## 更新机制
 
 - **正常路径**：CI 构建 → GitHub Release → `update.json` → root 管理器提示更新 → 安装后重启手机。CI 下载官方 tarball 时会校验 TLS 证书和 SHA-256，这是最可靠的更新渠道。
-- **快速更新**：在手机上从 pkgs.tailscale.com 下载官方 tarball，校验 SHA-256 后替换二进制并重启 `tailscaled`。如果手机上有 curl（例如 Termux），会用它下载，它会校验 TLS 证书；否则只能用 busybox wget，它不校验证书，此时完整性只依赖 SHA-256。图形界面会在这种情况下给出提示。
+- **快速更新**：需要 Android 的 `/system/bin/curl` 和可验证的 HTTPS 连接。模块验证官方 tarball 的 SHA-256，保存当前二进制和状态，再更换版本。原本在线的节点必须恢复 `Running`。更新中断或恢复失败时，请运行 `tsctl rollback`。系统 curl 不可用时，通过 root 管理器安装 Release ZIP。
 - 版本号格式是 `v<Tailscale 版本>-r<模块修订号>`。`versionCode` 用 `YYYYMMDDNN`，保证始终递增。
 
 ## 文件位置
@@ -100,7 +118,7 @@ MagicDNS 名称（`*.ts.net`）只有在 sing-box 能拿到域名时（开启嗅
 | `/data/adb/tailscale_xio/state/` | 节点登录状态（含私钥，权限 0700） |
 | `/data/adb/tailscale_xio/config/settings.conf` | 设置 |
 | `/data/adb/tailscale_xio/logs/` | `tailscaled.log`、`tsctl.log` |
-| `/data/adb/tailscale_xio/backup/` | 快速更新前的二进制（用于回滚） |
+| `/data/adb/tailscale_xio/backup/` | 快速更新前的二进制和状态快照 |
 | `/data/adb/tailscale_xio/migration/` | 从旧模块迁移时留下的副本 |
 
 数据目录和模块目录是分开的，所以更新或重装模块不会影响登录状态。

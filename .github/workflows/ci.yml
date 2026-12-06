@@ -17,7 +17,11 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       # Actions are pinned to a commit SHA: a tag can be moved to point at new
@@ -31,34 +35,59 @@ jobs:
           need=()
           command -v busybox > /dev/null || need+=(busybox-static)
           command -v shellcheck > /dev/null || need+=(shellcheck)
+          command -v openssl > /dev/null || need+=(openssl)
           if [ ${#need[@]} -gt 0 ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq "${need[@]}"
           fi
 
       - name: Resolve the latest Tailscale version
+        if: matrix.runner == 'ubuntu-26.04'
         id: ts
         run: bash tools/release.sh plan
 
       - name: Cache Tailscale tarballs
+        if: matrix.runner == 'ubuntu-26.04'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/tarballs
-          key: ts-tarballs-ci-${{ steps.ts.outputs.ts_version }}
+          key: ts-tarballs-ci-${{ steps.ts.outputs.ts_version }}-arm64-arm
 
       - name: Lint and test
         run: sudo -E env "PATH=$PATH" bash tools/test/run-tests.sh
 
       - name: Build a test package (latest stable Tailscale)
+        if: matrix.runner == 'ubuntu-26.04'
         run: >-
           bash tools/build.sh
           --ts-version "${{ steps.ts.outputs.ts_version }}"
           --version "v0.0.0-ci.${{ github.run_number }}"
           --version-code 1
+          --arch arm64,arm
           --cache-dir .cache/tarballs
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.runner == 'ubuntu-26.04'
         with:
           name: tailscale_xio-ci-${{ github.run_number }}
           path: dist/*.zip
           retention-days: 14
+
+  webui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install browser test tools
+        run: |
+          if ! command -v busybox >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq busybox-static
+          fi
+          python3 -m venv "$RUNNER_TEMP/xio-webui"
+          "$RUNNER_TEMP/xio-webui/bin/pip" install 'playwright==1.65.3'
+          "$RUNNER_TEMP/xio-webui/bin/python" -m playwright install --with-deps --only-shell chromium
+      - name: Test WebUI
+        run: '"$RUNNER_TEMP/xio-webui/bin/python" tools/test/webui_e2e.py "$RUNNER_TEMP/xio-webui-shots"'

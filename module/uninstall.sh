@@ -5,7 +5,11 @@
 MODDIR=${0%/*}
 DATA_DIR=${TSX_DATA_DIR:-/data/adb/tailscale_xio}
 
-[ -f "$MODDIR/scripts/tsctl" ] && /system/bin/sh "$MODDIR/scripts/tsctl" stop > /dev/null 2>&1
+if [ -f "$MODDIR/scripts/tsctl" ]; then
+  shell=/system/bin/sh
+  [ -x "$shell" ] || shell="sh"
+  "$shell" "$MODDIR/scripts/tsctl" stop > /dev/null 2>&1 || exit 0
+fi
 
 keep=$(sed -n 's/^KEEP_DATA_ON_UNINSTALL=["'"'"']\{0,1\}\([01]\).*/\1/p' "$DATA_DIR/config/settings.conf" 2> /dev/null | tail -n 1)
 if [ "$keep" = 0 ]; then

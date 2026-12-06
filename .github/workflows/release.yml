@@ -49,6 +49,7 @@ jobs:
           need=()
           command -v busybox > /dev/null || need+=(busybox-static)
           command -v shellcheck > /dev/null || need+=(shellcheck)
+          command -v openssl > /dev/null || need+=(openssl)
           if [ ${#need[@]} -gt 0 ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq "${need[@]}"
