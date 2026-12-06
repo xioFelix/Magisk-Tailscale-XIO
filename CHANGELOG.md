@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- 32-bit ARM (`arm`) builds are now published alongside `arm64`.
+- Build and release hardening, no change in module behaviour: actions pinned to commit SHAs, job timeouts, cached Tailscale tarballs, and an issue opened automatically when a scheduled release fails.
+
 ## v1.106.4-r1 (2026-12-06)
 
 - Tailscale 1.106.4 ([release notes](https://tailscale.com/changelog))
