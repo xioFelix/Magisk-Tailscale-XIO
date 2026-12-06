@@ -54,12 +54,20 @@ jobs:
             sudo apt-get install -y -qq "${need[@]}"
           fi
 
+      # Cache keys reject commas, so "arm64,arm" has to become "arm64-arm".
+      - name: Cache key
+        if: steps.plan.outputs.release == 'true'
+        id: cachekey
+        env:
+          ARCHES: ${{ vars.BUILD_ARCHES }}
+        run: echo "arches=$(printf '%s' "${ARCHES:-arm64}" | tr ',' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Cache Tailscale tarballs
         if: steps.plan.outputs.release == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/tarballs
-          key: ts-tarballs-release-${{ steps.plan.outputs.ts_version }}-${{ vars.BUILD_ARCHES || 'arm64' }}
+          key: ts-tarballs-release-${{ steps.plan.outputs.ts_version }}-${{ steps.cachekey.outputs.arches }}
 
       - name: Test
         if: steps.plan.outputs.release == 'true'
