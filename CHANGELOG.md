@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## v1.106.4-r1 (2026-12-06)
+
+- Tailscale 1.106.4 ([release notes](https://tailscale.com/changelog))
 - First release: a from-scratch rewrite replacing magisk-tailscaled.
 - Supervisor with crash restart and exponential backoff; follows module enable/disable live.
 - Migrates the login state from magisk-tailscaled, so the node keeps its 100.x address.
