@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v1.106.5-r1 (2026-12-12)
+
+- Tailscale 1.106.5 ([release notes](https://tailscale.com/changelog))
+
 ## v1.106.4-r4 (2026-12-06)
 
 - Tailscale 1.106.4 ([release notes](https://tailscale.com/changelog))
