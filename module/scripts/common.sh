@@ -29,6 +29,11 @@ TMP_DIR=$DATA_DIR/tmp
 BACKUP_DIR=$DATA_DIR/backup
 MIGRATION_DIR=$DATA_DIR/migration
 UPDATE_PENDING=$BACKUP_DIR/update-pending
+# A quick update runs in a detached worker (see tsctl __update-worker) because a
+# download plus a daemon restart easily outlives the WebUI call that started it.
+UPDATE_PID=$RUN_DIR/update.pid
+UPDATE_STATE=$RUN_DIR/update.state
+UPDATE_RESULT=$RUN_DIR/update.result
 
 BIN_DIR=$MODDIR/bin
 TAILSCALE=$BIN_DIR/tailscale
@@ -308,6 +313,14 @@ json_or_null() {
   case $1 in '{'*) printf '%s' "$1" ;; *) printf null ;; esac
 }
 
+is_json_object() { [ -s "$1" ] && [ "$(head -c 1 "$1" 2>/dev/null)" = '{' ]; }
+
+# Collapses arbitrary text onto one line so that it stays a single log record
+# and a single JSON string. curl and tailscaled both produce multi-line output.
+single_line() {
+  printf '%s' "$1" | tr '\n\r\t' '   ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//' | cut -c 1-300
+}
+
 is_version() { printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
 
 # ver_gt A B: true when version A is newer than B (numeric x.y.z).
@@ -360,6 +373,13 @@ supervisor_pid() {
   local p
   p=$(read_pidfile "$RUN_DIR/supervisor.pid")
   pid_alive "$p" && pid_cmdline_has "$p" "__supervise" && echo "$p"
+}
+
+# True while a quick update (or a rollback) is running in the detached worker.
+update_running() {
+  local p
+  p=$(read_pidfile "$UPDATE_PID")
+  [ -n "$p" ] && pid_alive "$p" && pid_cmdline_has "$p" "__update-worker"
 }
 
 # Another tailscaled (for example the old module's) would fight ours over the
@@ -463,10 +483,11 @@ backend_state() {
 # Daemon state and the module description shown in the root manager
 # ---------------------------------------------------------------------------
 
-# stopped | disabled | starting | running | backoff | crashloop | conflict
+# stopped | disabled | updating | starting | running | backoff | crashloop | conflict
 daemon_state() {
   if module_inactive; then echo disabled; return; fi
   if migration_pending; then echo migration-pending; return; fi
+  if update_running; then echo updating; return; fi
   if [ -f "$UPDATE_PENDING" ] && [ -z "$(supervisor_pid)" ]; then echo recovery-required; return; fi
   if [ -z "$(supervisor_pid)" ]; then echo stopped; return; fi
   local s=''
@@ -490,6 +511,7 @@ status_text() {
         *) echo "ℹ️ $bs" ;;
       esac ;;
     starting) echo "🔄 $(t '启动中' 'Starting')" ;;
+    updating) echo "⬆️ $(t '正在更新 Tailscale' 'Updating Tailscale')" ;;
     backoff) echo "⚠️ $(t 'tailscaled 已退出，正在重试' 'tailscaled exited, retrying')" ;;
     crashloop) echo "❌ $(t 'tailscaled 反复崩溃，请查看日志' 'tailscaled keeps crashing, check the logs')" ;;
     conflict) echo "⚠️ $(t '检测到其他 tailscaled 进程（旧模块？），已暂停' 'Another tailscaled is running (old module?), paused')" ;;

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Quick update from the WebUI no longer fails halfway through. The update runs in a detached worker and the page polls `tsctl update status`, so a 40 MB download is no longer tied to the WebUI shell call, which the manager app could freeze or kill together with its own cgroup. The page shows the current phase and how long it has been running, and picks the update back up if it is reopened while one is in progress.
+- Retry and resume the Tailscale tarball download up to three times, and say what actually went wrong. A failed quick update used to leave only "download over verified HTTPS failed" in the UI and nothing at all in `tsctl.log`; it now reports the curl error and exit code, and logs it as an error.
+- Log `tsctl update check` results, and every failed update or rollback, so a failure is never silent in the log again.
+- Do not roll back when the node was already offline before the update. A node that could not reach the control server reported `NoState` after the swap and was treated as a broken binary; it is now accepted, because a network problem is not a binary problem. The failure message also names the backend state instead of only saying the update "did not become healthy".
+- The WebUI log view folds a multi-line `tailscaled` record back into one row. Go writes a single record as several lines with the timestamp on the first one, so one failed dial used to appear as three rows and was counted three times by the severity filter.
+- Show "updating" in the module description and in the WebUI while a quick update runs, instead of the module looking stopped.
+
 ## v1.106.5-r1 (2026-12-12)
 
 - Tailscale 1.106.5 ([release notes](https://tailscale.com/changelog))

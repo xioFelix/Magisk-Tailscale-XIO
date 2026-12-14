@@ -93,8 +93,10 @@ Tailscale
 Module
   config list|get K|set K V [K V...]|json|path
   logs [tailscaled|tsctl|login] [lines]   |   logs clear
-  update check [--json] | update apply [VERSION] [--json]
-  rollback              restore the tailscale binaries saved before an update
+  update check [--json] | update apply [VERSION] [--json] [--detach]
+  update status [--json]  progress of the detached quick update
+  rollback [--json] [--detach]
+                        restore the tailscale binaries saved before an update
   migrate status        show the legacy migration stage
   migrate prepare       prepare the next reboot to use XIO
   migrate restore       restore the legacy boot behavior, then reboot
@@ -298,7 +300,7 @@ cmd_boot() {
     cmd_stop > /dev/null || return 1
   fi
   rm -f "$RUN_DIR/state" "$RUN_DIR/supervisor.pid" "$RUN_DIR/tailscaled.pid" \
-    "$RUN_DIR/tailscaled.started" "$RUN_DIR/login.pid" "$SOCKET"
+    "$RUN_DIR/tailscaled.started" "$RUN_DIR/login.pid" "$RUN_DIR/update.pid" "$SOCKET"
   rm -rf "${TMP_DIR:?}"/*
   rotate_file "$TSCTL_LOG" "$LOG_MAX_KB"
   rotate_file "$TSD_LOG" "$LOG_MAX_KB" copytruncate
@@ -709,7 +711,12 @@ main() {
     config) cmd_config "$@" ;;
     logs | log) cmd_logs "$@" ;;
     update) ensure_dirs; lazy_update; cmd_update "$@" ;;
-    rollback) lazy_update; with_operation_lock cmd_rollback "$@" ;;
+    rollback)
+      lazy_update
+      case " $* " in
+        *" --detach "*) update_start_worker rollback ;;
+        *) with_operation_lock cmd_rollback "$@" ;;
+      esac ;;
     migrate)
       # shellcheck source=module/scripts/migration.sh
       . "$SCRIPT_DIR/migration.sh"
@@ -721,6 +728,11 @@ main() {
     desc) config_load; update_description ;;
     boot) with_operation_lock cmd_boot ;;
     __supervise) cmd_supervise ;;
+    __update-worker)
+      # Internal: the detached quick-update worker. Writes its progress and the
+      # final JSON result to files instead of talking to whoever started it.
+      lazy_update
+      cmd_update_worker "$@" ;;
     help | -h | --help) usage ;;
     *) echo "tsctl: unknown command: $cmd" >&2; usage >&2; exit 2 ;;
   esac

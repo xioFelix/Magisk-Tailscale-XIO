@@ -19,6 +19,9 @@ if ! is_android; then
   PKGS_BASE=${TSX_PKGS_BASE:-$PKGS_BASE}
 fi
 UPDATE_CACHE=$RUN_DIR/update.json
+DL_TRIES=${TSX_DL_TRIES:-3}
+DL_ERR=
+DL_ERR_FILE=$RUN_DIR/dl.err
 
 # Match the ABI selected during installation, including 32-bit Android
 # userspace on a 64-bit kernel. Older installations have no ARCH file.
@@ -50,16 +53,46 @@ pick_downloader() {
   DL_TLS=1
 }
 
-dl() {
-  case $1 in https://*) ;; *) return 1 ;; esac
-  set -- -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
-    --connect-timeout 15 --max-time 900 -o "$2" "$1"
+# One curl run. stderr goes to a file so that a failure can be explained in the
+# log and in the WebUI instead of a generic "download failed".
+# shellcheck disable=SC2086 # ${3:+-C -} is two words on purpose
+dl_once() { # URL OUT [RESUME]
+  local url="$1" out="$2" resume="$3"
   if is_android; then
     # Keep the platform CA store and ignore user curlrc, proxy and CA settings.
-    env -i PATH=/system/bin "$DL_TOOL" "$@"
+    env -i PATH=/system/bin "$DL_TOOL" -q --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      -fsSL --connect-timeout 15 --max-time 900 ${resume:+-C -} -o "$out" "$url" 2> "$DL_ERR_FILE"
   else
-    "$DL_TOOL" "$@"
+    "$DL_TOOL" -q --proto '=https' --proto-redir '=https' --tlsv1.2 \
+      -fsSL --connect-timeout 15 --max-time 900 ${resume:+-C -} -o "$out" "$url" 2> "$DL_ERR_FILE"
   fi
+}
+
+# A phone on mobile data drops TLS connections often enough that a single
+# attempt is not good enough: retry a few times and resume the partial file.
+dl() { # URL OUT
+  local url="$1" out="$2" n=1 rc
+  DL_ERR=
+  case $url in https://*) ;; *) DL_ERR='only HTTPS downloads are allowed'; return 1 ;; esac
+  while :; do
+    if [ "$n" -gt 1 ] && [ -s "$out" ]; then
+      dl_once "$url" "$out" resume
+    else
+      dl_once "$url" "$out"
+    fi
+    rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    DL_ERR=$(single_line "$(cat "$DL_ERR_FILE" 2> /dev/null)")
+    [ -n "$DL_ERR" ] || DL_ERR="curl exited with $rc"
+    # 33: the server cannot resume; 36: the range is not satisfiable.
+    case $rc in 33 | 36) rm -f "$out" ;; esac
+    [ "$n" -lt "$DL_TRIES" ] || break
+    log_warn "update: download attempt $n/$DL_TRIES failed (curl $rc): $DL_ERR"
+    n=$((n + 1))
+    sleep 2
+  done
+  # The caller reports and logs the final message, which carries DL_ERR.
+  return 1
 }
 
 write_update_cache() { # current latest error
@@ -69,6 +102,106 @@ write_update_cache() { # current latest error
     "$(json_str "$1")" "$(json_str "$2")" "$UPDATE_TRACK" "$avail" "$(now)" \
     "$(json_str "${DL_TOOL##*/}")" "$(json_bool "$DL_TLS")" "$(json_str "$3")")
   write_atomic "$UPDATE_CACHE" "$json"
+}
+
+# ---------------------------------------------------------------------------
+# Progress and the detached worker
+# ---------------------------------------------------------------------------
+# The WebUI used to call `update apply` and wait for it. That call has to
+# survive a 40 MB download and a daemon restart, and it does not: the manager
+# app freezes or kills the child process with its own cgroup, and the bridge
+# gives up long before the download is done. The work therefore runs in a
+# detached worker and the page polls `update status`.
+
+UPDATE_SINCE=
+# Only the detached worker publishes progress: a quick update started from a
+# terminal prints to the terminal, and must not leave a state file behind that
+# `update status` would later report as an interrupted run.
+UPDATE_WORKER=0
+
+update_progress() { # PHASE [VERSION]
+  [ "$UPDATE_WORKER" = 1 ] || return 0
+  [ -n "$UPDATE_SINCE" ] || UPDATE_SINCE=$(now)
+  write_atomic "$UPDATE_STATE" "$(printf '{"phase":"%s","version":%s,"since":%s,"pid":%s}' \
+    "$1" "$(json_str "${2:-}")" "$UPDATE_SINCE" "$$")"
+}
+
+# What the WebUI polls: is the worker alive, what is it doing, and how did the
+# last run end.
+update_status_json() {
+  local phase='' ver='' since='' elapsed=null result=null running=false p
+  p=$(read_pidfile "$UPDATE_PID")
+  [ -n "$p" ] && pid_alive "$p" && pid_cmdline_has "$p" "__update-worker" && running=true
+  if [ -f "$UPDATE_STATE" ]; then
+    phase=$(sed -n 's/.*"phase":"\([a-z]*\)".*/\1/p' "$UPDATE_STATE" 2> /dev/null | head -n 1)
+    ver=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$UPDATE_STATE" 2> /dev/null | head -n 1)
+    since=$(sed -n 's/.*"since":\([0-9][0-9]*\).*/\1/p' "$UPDATE_STATE" 2> /dev/null | head -n 1)
+  fi
+  [ ! -s "$UPDATE_RESULT" ] || result=$(json_or_null "$(cat "$UPDATE_RESULT")")
+  # A phase left behind by a worker that is gone means the update was cut off.
+  if [ "$running" = false ] && [ -n "$phase" ]; then
+    case $phase in done | failed | interrupted) ;; *) phase=interrupted ;; esac
+  fi
+  if is_uint "$since"; then
+    elapsed=$(($(now) - since))
+  else
+    since=null
+  fi
+  printf '{"running":%s,"phase":"%s","version":%s,"since":%s,"elapsed":%s,"result":%s}\n' \
+    "$running" "$phase" "$(json_str "$ver")" "$since" "$elapsed" "$result"
+}
+
+# Starts `tsctl __update-worker TASK VERSION` outside this process and returns
+# immediately, so that a caller in the WebUI is never the one holding the
+# download open.
+update_start_worker() { # TASK [VERSION]
+  local task="$1" ver="${2:-}"
+  if update_running; then
+    update_result 1 false "an update is already running"
+    return 1
+  fi
+  if [ -f "$UPDATE_PENDING" ]; then
+    update_result 1 false "restore the interrupted update with tsctl rollback first"
+    return 1
+  fi
+  rm -f "$UPDATE_STATE" "$UPDATE_RESULT" "$UPDATE_RESULT.tmp" "$UPDATE_RESULT.err" "$UPDATE_PID"
+  # A process started from a WebUI or manager app inherits the app's cgroup and
+  # would be frozen or killed together with the app.
+  escape_cgroup
+  set_oom_adj $$ -800
+  # shellcheck disable=SC2046 # self_shell prints "busybox sh" or a single path
+  spawn_detached $(self_shell) "$SELF" __update-worker "$task" "$ver"
+  log_info "update: $task $ver started in a detached worker"
+  printf '{"ok":true,"started":true,"message":%s}\n' "$(json_str "started $task $ver")"
+}
+
+# The worker itself. Everything it prints goes to files, because it has no
+# terminal: stdout is the JSON result the WebUI reads, stderr is the reason.
+cmd_update_worker() { # TASK [VERSION]
+  local task="$1" ver="${2:-}" out="$UPDATE_RESULT.tmp" err="$UPDATE_RESULT.err" ok=0
+  ensure_dirs || exit 1
+  echo $$ > "$UPDATE_PID"
+  trap 'rm -f "$UPDATE_PID"' EXIT
+  rm -f "$out" "$err" "$UPDATE_RESULT"
+  UPDATE_SINCE=$(now)
+  UPDATE_WORKER=1
+  update_progress start "$ver"
+  log_info "update: worker $$ runs $task ${ver:-(latest)}"
+  case $task in
+    apply) with_operation_lock update_apply "$ver" 1 > "$out" 2> "$err" && ok=1 ;;
+    rollback) with_operation_lock cmd_rollback --json > "$out" 2> "$err" && ok=1 ;;
+    *) echo "tsctl: unknown update task: $task" >&2; exit 2 ;;
+  esac
+  if ! is_json_object "$out"; then
+    update_result 1 false "$(single_line "$(cat "$err" 2> /dev/null)")" > "$out"
+  fi
+  mv -f "$out" "$UPDATE_RESULT"
+  if [ "$ok" = 1 ]; then
+    update_progress "done" "$ver"
+  else
+    update_progress failed "$ver"
+  fi
+  log_info "update: worker $$ finished $task ${ver:-(latest)} with status $ok"
 }
 
 # Prints the latest version on the configured track.
@@ -94,6 +227,11 @@ update_check() {
     DL_TLS=0
   fi
   write_update_cache "$cur" "$latest" "$err" || return 1
+  if [ -n "$err" ]; then
+    log_warn "update check: $err"
+  else
+    log_info "update check: installed $cur, $UPDATE_TRACK latest $latest"
+  fi
   if [ "$json" = 1 ]; then
     cat "$UPDATE_CACHE"
   elif [ -n "$err" ]; then
@@ -116,9 +254,25 @@ daemon_healthy() { # expected_version previous_mode
   state=$(printf '%s\n' "$s" | json_field BackendState)
   case $state in
     Running) return 0 ;;
-    NeedsLogin | NeedsMachineAuth | Stopped) [ "$2" = daemon ] ;;
+    # A node that was already connecting or offline when the update started
+    # cannot be required to come back online: the control server may be
+    # unreachable, which is a network problem and not a broken binary.
+    NeedsLogin | NeedsMachineAuth | Stopped | NoState | Starting) [ "$2" = daemon ] ;;
     *) return 1 ;;
   esac
+}
+
+# Why a health check did not pass. Without this the log said only that the
+# update "did not become healthy", which hides the difference between a broken
+# binary and a phone that cannot reach the control server.
+health_hint() {
+  local bs
+  if [ -z "$(tailscaled_pid)" ]; then
+    printf 'tailscaled is not running'
+    return
+  fi
+  bs=$(backend_state)
+  printf 'backend %s' "${bs:-unreachable}"
 }
 
 install_binaries() { # SRC_DIR - atomic per file; a running binary may be replaced
@@ -166,6 +320,9 @@ update_result() { # json ok message
   else
     echo "update failed: $3" >&2
   fi
+  # Every failure is worth a log line: without it a failed quick update left no
+  # trace at all beyond the download it had started.
+  [ "$2" = true ] || log_err "update: $3"
   [ "$2" = true ]
 }
 
@@ -245,10 +402,12 @@ update_apply() ( # [VERSION] json
   tgz=$work/$name.tgz
   log_info "update: $cur -> $want ($arch) over verified HTTPS"
   [ "$json" = 1 ] || echo "downloading $name.tgz ..."
+  update_progress download "$want"
   if ! dl "$PKGS_BASE/$UPDATE_TRACK/$name.tgz" "$tgz" || ! dl "$PKGS_BASE/$UPDATE_TRACK/$name.tgz.sha256" "$tgz.sha256"; then
-    update_result "$json" false "download over verified HTTPS failed"
+    update_result "$json" false "download failed: ${DL_ERR:-unknown error}"
     return 1
   fi
+  update_progress verify "$want"
   expect=$(awk '{ print $1; exit }' "$tgz.sha256")
   got=$(sha256sum "$tgz" | awk '{ print $1 }')
   if ! printf '%s' "$expect" | grep -Eq '^[0-9a-f]{64}$' || [ "$expect" != "$got" ]; then
@@ -256,6 +415,7 @@ update_apply() ( # [VERSION] json
     update_result "$json" false "checksum mismatch"
     return 1
   fi
+  update_progress unpack "$want"
   src=$work/$name
   if ! tar -xzf "$tgz" -C "$work" "$name/tailscale" "$name/tailscaled" ||
     [ ! -f "$src/tailscale" ] || [ -L "$src/tailscale" ] || [ ! -f "$src/tailscaled" ] || [ -L "$src/tailscaled" ]; then
@@ -270,6 +430,7 @@ update_apply() ( # [VERSION] json
   fi
 
   previous=$(active_backup) || previous=
+  update_progress backup "$want"
   backup=$(save_backup "$cur") || { update_result "$json" false "could not back up the installed binaries"; return 1; }
   mode=$(running_mode)
   if ! cmd_stop > /dev/null; then
@@ -288,39 +449,50 @@ update_apply() ( # [VERSION] json
     return 1
   fi
 
-  if install_binaries "$src" && start_and_check "$want" "$mode" && rm -f "$UPDATE_PENDING"; then
-    discard_generated_backup "$previous"
-    write_update_cache "$want" "$want" ""
-    log_info "update: now on $want"
-    update_description
-    update_result "$json" true "updated $cur -> $want"
-    return
+  update_progress install "$want"
+  if install_binaries "$src"; then
+    update_progress restart "$want"
+    if start_and_check "$want" "$mode" && rm -f "$UPDATE_PENDING"; then
+      discard_generated_backup "$previous"
+      write_update_cache "$want" "$want" ""
+      log_info "update: now on $want"
+      update_description
+      update_result "$json" true "updated $cur -> $want"
+      return
+    fi
   fi
 
-  log_err "update: $want did not become healthy, restoring $cur"
+  log_err "update: $want did not become healthy ($(health_hint)), restoring $cur"
   if restore_backup "$backup" "$cur" "$mode" state; then
     if select_backup "$previous"; then discard_generated_backup "$backup"; fi
     write_update_cache "$cur" "$want" "update to $want failed; restored and verified $cur"
     update_result "$json" false "update to $want failed; restored and verified $cur"
   else
     write_update_cache "$(ts_bin_version)" "$want" "update and recovery failed; run tsctl rollback"
-    update_result "$json" false "update and recovery failed; the backup is retained. Run tsctl rollback"
+    update_result "$json" false "update and recovery failed; the backup is retained ($(health_hint)). Run tsctl rollback"
   fi
 )
 
 cmd_update() {
-  local sub="${1:-check}" json=0 ver='' a
+  local sub="${1:-check}" json=0 detach=0 ver='' a
   [ $# -gt 0 ] && shift
   for a in "$@"; do
     case $a in
       --json) json=1 ;;
+      --detach) detach=1 ;;
       *) ver=$a ;;
     esac
   done
   case $sub in
     check) update_check $json ;;
-    apply) with_operation_lock update_apply "$ver" "$json" ;;
-    *) echo "usage: tsctl update check|apply [VERSION] [--json]" >&2; return 2 ;;
+    apply)
+      if [ "$detach" = 1 ]; then
+        update_start_worker apply "$ver"
+      else
+        with_operation_lock update_apply "$ver" "$json"
+      fi ;;
+    status) update_status_json ;;
+    *) echo "usage: tsctl update check|apply|status [VERSION] [--json] [--detach]" >&2; return 2 ;;
   esac
 }
 
@@ -347,8 +519,9 @@ cmd_rollback() {
     write_atomic "$UPDATE_PENDING" "$mode $restore" ||
       { update_result "$json" false "could not record the rollback"; return 1; }
   fi
+  update_progress restore "$bk"
   if ! restore_backup "$dir" "$bk" "$mode" "$restore"; then
-    update_result "$json" false "rollback did not become healthy; backup retained"
+    update_result "$json" false "rollback did not become healthy ($(health_hint)); backup retained"
     return 1
   fi
   if select_backup ""; then discard_generated_backup "$dir"; fi

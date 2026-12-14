@@ -59,6 +59,7 @@ su -c tsctl restart         # 重启 tailscaled（修改设置后使用）
 su -c tsctl config set TS_SOCKS5 1
 su -c tsctl update check    # 检查官方新版本
 su -c tsctl update apply    # 快速更新（不重启手机）
+su -c tsctl update status   # 查看后台快速更新的进度
 su -c tsctl rollback        # 恢复更新前的二进制
 su -c tsctl logs tailscaled 200
 su -c tsctl doctor          # 诊断信息，报告问题时附上
@@ -108,6 +109,7 @@ MagicDNS 名称（`*.ts.net`）只有在 sing-box 能拿到域名时（开启嗅
 
 - **正常路径**：CI 构建 → GitHub Release → `update.json` → root 管理器提示更新 → 安装后重启手机。CI 下载官方 tarball 时会校验 TLS 证书和 SHA-256，这是最可靠的更新渠道。
 - **快速更新**：需要 Android 的 `/system/bin/curl` 和可验证的 HTTPS 连接。模块验证官方 tarball 的 SHA-256，保存当前二进制和状态，再更换版本。原本在线的节点必须恢复 `Running`。更新中断或恢复失败时，请运行 `tsctl rollback`。系统 curl 不可用时，通过 root 管理器安装 Release ZIP。
+  WebUI 会把更新放到独立的后台进程里执行并轮询进度，所以长时间的下载不再依赖页面，也不会因为管理器 App 被冻结或杀掉而中断。下载失败会自动重试并续传，失败原因（真实的 curl 报错）会写进 `tsctl.log`。
 - 版本号格式是 `v<Tailscale 版本>-r<模块修订号>`。`versionCode` 用 `YYYYMMDDNN`，保证始终递增。
 
 ## 文件位置

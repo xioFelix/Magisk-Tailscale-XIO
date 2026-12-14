@@ -178,6 +178,16 @@ with sync_playwright() as pw:
     expect(page.inner_text(".status-title") == "Connected", "preview mode renders (en)")
     page.click("[data-action=check-update]")
     page.wait_for_selector("[data-action=apply-update]")
+    # The quick update runs in a detached worker and the page polls its
+    # progress, so the whole flow has to work without a long shell call.
+    page.click("[data-action=apply-update]")
+    page.wait_for_selector("#dialog-ok")
+    page.click("#dialog-ok")
+    page.wait_for_function("document.querySelector('#snackbar').textContent.includes('1.108.0')", timeout=60000)
+    snack = page.inner_text("#snackbar")
+    expect("1.108.0" in snack, f"preview: quick update reports success ({snack})")
+    page.wait_for_function("document.querySelector('#busy').hidden")
+    expect("1.108.0" in page.inner_text("#tab-overview"), "preview: overview shows the new version")
     page.screenshot(path=str(OUT / "preview-en.png"), full_page=True)
     expect(not errors, f"preview: no page errors {errors}")
     ctx.close()

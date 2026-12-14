@@ -24,6 +24,7 @@ const I18N = {
     preview: '预览模式：没有检测到 KernelSU WebUI 接口，下面是示例数据。',
     load_failed: '读取状态失败', retry: '重试',
     st_stopped: '已停止', st_disabled: '模块已停用', st_conflict: '检测到其他 tailscaled',
+    st_updating: '正在更新 Tailscale', sub_updating: '下载并替换二进制后会重启 tailscaled。',
     st_migration: '等待迁移', sub_migration: '旧模块继续运行。备份并按项目说明准备切换。',
     st_recovery: '更新需要恢复', sub_recovery: '恢复备份的版本后，再启动 Tailscale。',
     st_crashloop: 'tailscaled 反复崩溃', st_backoff: 'tailscaled 已退出，正在重试',
@@ -45,11 +46,16 @@ const I18N = {
     health: '健康检查', proxies: '本地代理',
     versions: '版本', module: '模块', tailscale: 'Tailscale', latest_control: '最新版本（控制面通知）',
     latest_pkgs: '最新版本（{0}）', check_update: '检查更新', quick_update: '快速更新到 {0}',
-    rollback_to: '回滚到 {0}', up_to_date: '已是最新版本', update_hint: '推荐通过 root 管理器更新模块。快更需要系统 curl 和可验证的 HTTPS 连接。',
+    rollback_to: '回滚到 {0}', up_to_date: '已是最新版本', update_hint: '推荐通过 root 管理器更新模块。快更需要系统 curl 和可验证的 HTTPS 连接；开始在后台运行后可以离开本页。',
     update_confirm_title: '快速更新 Tailscale',
     update_confirm_body: '将下载官方 {0} 的静态二进制，校验 SHA-256 后替换并重启 tailscaled。新版本启动失败会自动回滚。',
-    updating: '正在下载并更新，请不要关闭页面…',
+    updating: '正在下载并更新…',
     rollback_confirm: '恢复更新前的 Tailscale {0} 并重启 tailscaled？',
+    phase_start: '准备中', phase_download: '正在下载', phase_verify: '正在校验 SHA-256',
+    phase_unpack: '正在解压', phase_backup: '正在备份当前版本', phase_install: '正在替换二进制',
+    phase_restart: '正在重启 tailscaled', phase_restore: '正在恢复备份',
+    update_elapsed: '{0} · {1} 秒', update_interrupted: '更新被中断，可重试；如果二进制已替换，请回滚',
+    update_timeout: '等待更新结果超时，请查看日志', update_not_started: '更新没有启动，请查看日志',
     devices_search: '搜索设备名、IP、系统', this_device: '本机', online_count: '在线 {0} / 共 {1}',
     exit_node: '出口节点', exit_node_option: '可作出口', direct: '直连', relay: '中继 {0}', idle: '在线',
     offline: '离线', last_seen: '最后在线 {0}', no_devices: '还没有其他设备',
@@ -87,6 +93,7 @@ const I18N = {
     preview: 'Preview mode: no KernelSU WebUI bridge found, showing sample data.',
     load_failed: 'Could not read the status', retry: 'Retry',
     st_stopped: 'Stopped', st_disabled: 'Module disabled', st_conflict: 'Another tailscaled is running',
+    st_updating: 'Updating Tailscale', sub_updating: 'The binaries are swapped and tailscaled restarts when the download finishes.',
     st_migration: 'Migration pending', sub_migration: 'The legacy module stays active. Back up its state and follow the project migration instructions.',
     st_recovery: 'Update needs recovery', sub_recovery: 'Restore the saved version before starting Tailscale.',
     st_crashloop: 'tailscaled keeps crashing', st_backoff: 'tailscaled exited, retrying',
@@ -108,11 +115,16 @@ const I18N = {
     health: 'Health', proxies: 'Local proxies',
     versions: 'Versions', module: 'Module', tailscale: 'Tailscale', latest_control: 'Latest (from control)',
     latest_pkgs: 'Latest ({0})', check_update: 'Check for updates', quick_update: 'Quick update to {0}',
-    rollback_to: 'Roll back to {0}', up_to_date: 'Up to date', update_hint: 'Update the module through your root manager. Quick update requires system curl and verified HTTPS.',
+    rollback_to: 'Roll back to {0}', up_to_date: 'Up to date', update_hint: 'Update the module through your root manager. Quick update needs system curl and verified HTTPS; it runs in the background, so you can leave this page.',
     update_confirm_title: 'Quick update Tailscale',
     update_confirm_body: 'Downloads the official {0} static binaries, verifies the SHA-256, swaps them and restarts tailscaled. A failed start rolls back automatically.',
-    updating: 'Downloading and updating, keep this page open…',
+    updating: 'Downloading and updating…',
     rollback_confirm: 'Restore Tailscale {0} from before the update and restart tailscaled?',
+    phase_start: 'Preparing', phase_download: 'Downloading', phase_verify: 'Verifying the SHA-256',
+    phase_unpack: 'Unpacking', phase_backup: 'Backing up the current version', phase_install: 'Installing the binaries',
+    phase_restart: 'Restarting tailscaled', phase_restore: 'Restoring the backup',
+    update_elapsed: '{0} · {1}s', update_interrupted: 'The update was interrupted; retry, or roll back if the binaries were already swapped',
+    update_timeout: 'Timed out waiting for the update; check the logs', update_not_started: 'The update did not start; check the logs',
     devices_search: 'Search name, IP or OS', this_device: 'This device', online_count: '{0} online / {1} total',
     exit_node: 'Exit node', exit_node_option: 'Exit node option', direct: 'Direct', relay: 'Relay {0}', idle: 'Online',
     offline: 'Offline', last_seen: 'Last seen {0}', no_devices: 'No other devices yet',
@@ -351,6 +363,7 @@ function overall(d) {
     stopped: ['muted', 'st_stopped', 'sub_stopped'],
     disabled: ['muted', 'st_disabled', 'sub_disabled'],
     conflict: ['bad', 'st_conflict', 'sub_conflict'],
+    updating: ['accent', 'st_updating', 'sub_updating'],
     'migration-pending': ['warn', 'st_migration', 'sub_migration'],
     'recovery-required': ['bad', 'st_recovery', 'sub_recovery'],
     crashloop: ['bad', 'st_crashloop', 'sub_crashloop'],
@@ -399,6 +412,7 @@ function render() {
   }
   if (S.tab === 'devices') renderDevices();
   if (S.tab === 'settings' && !$('#tab-settings').dataset.rendered) renderSettings();
+  if (S.data?.daemon?.state === 'updating' && !pollingUpdate) resumeUpdate();
 }
 
 function renderHeader() {
@@ -449,7 +463,7 @@ function renderOverview() {
   if (running && bs === 'Running') buttons.push(btn('down', T('disconnect'), 'grow'));
   if (running && bs === 'Stopped') buttons.push(btn('up', T('connect'), 'primary grow'));
   if (['crashloop', 'backoff', 'conflict'].includes(ds)) buttons.push(btn('goto-logs', T('view_logs'), 'grow'));
-  if (!['stopped', 'disabled', 'migration-pending', 'recovery-required'].includes(ds)) {
+  if (!['stopped', 'disabled', 'migration-pending', 'recovery-required', 'updating'].includes(ds)) {
     buttons.push(btn('restart', T('restart'), 'ghost'));
     buttons.push(btn('stop', T('stop'), 'ghost danger'));
   }
@@ -527,7 +541,7 @@ function versionCard(d) {
   if (u && u.latest) rows.push(kvRow(T('latest_pkgs', u.track), u.available ? u.latest : `${u.latest} · ${T('up_to_date')}`, { mono: true }));
   if (u && u.error) rows.push(`<p class="small" style="color:var(--bad)">${esc(u.error)}</p>`);
   const buttons = [btn('check-update', T('check_update'))];
-  if (u?.available && u.tlsVerified && !['disabled', 'migration-pending', 'recovery-required'].includes(d.daemon.state)) {
+  if (u?.available && u.tlsVerified && !['disabled', 'migration-pending', 'recovery-required', 'updating'].includes(d.daemon.state)) {
     buttons.push(btn('apply-update', T('quick_update', u.latest), 'primary'));
   }
   if (m.backupVersion) buttons.push(btn('rollback', T('rollback_to', m.backupVersion), 'ghost'));
@@ -708,15 +722,35 @@ function logLocalTime(line) {
   return `${stamp} ${line.slice(m[0].length)}`;
 }
 
+// tsctl writes "YYYY-MM-DD HH:MM:SS [LEVEL] ..." in local time.
+const TSCTL_TS_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} /;
+
+/**
+ * Splits the log into records. Go's log package writes one record as several
+ * lines and only the first carries a timestamp, so the continuation lines are
+ * folded back into their record: otherwise a single failed dial shows up as
+ * three rows, is counted three times and gets filtered on its own.
+ */
+function logEntries() {
+  const out = [];
+  for (const raw of S.logLines) {
+    const text = S.logs === 'tailscaled' ? logLocalTime(raw) : raw;
+    const starts = LOG_TS_RE.test(raw) || TSCTL_TS_RE.test(raw) || raw.startsWith('=====');
+    if (!starts && out.length) {
+      out[out.length - 1].text += `\n${text}`;
+      continue;
+    }
+    out.push({ text, lv: logLevel(text.split('\n')[0]) });
+  }
+  return out;
+}
+
 function paintLogs() {
   const box = $('#logbox');
   const bar = $('#logbar');
   if (!box || !bar) return;
 
-  const rows = S.logLines.map((raw) => {
-    const text = S.logs === 'tailscaled' ? logLocalTime(raw) : raw;
-    return { text, lv: logLevel(text) };
-  });
+  const rows = logEntries();
   const atLeast = (min) => rows.filter((r) => LOG_RANK[r.lv] >= min).length;
 
   const chips = [
@@ -757,7 +791,7 @@ async function renderLogs() {
       ${tzNote}
       <div class="btn-row">${btn('logs-clear', T('logs_clear'), 'ghost danger')}</div>
     </section>`;
-  const r = await run(`logs ${S.logs} 400`, { quiet: true });
+  const r = await run(`logs ${S.logs} 600`, { quiet: true });
   const text = (r.stdout || r.stderr || '').replace(/\s+$/, '');
   S.logLines = text ? text.split('\n') : [];
   paintLogs();
@@ -782,6 +816,71 @@ const setConfig = async (key, value) => {
   await refresh({ silent: true });
   return r;
 };
+
+/* A quick update downloads ~40 MB and then restarts the daemon. That is far
+ * longer than a WebUI shell call can be trusted to survive: the manager app may
+ * be frozen or killed together with the child it spawned. So the work runs in a
+ * detached worker (`--detach`) and this page only polls its progress. */
+const PHASE_LABEL = {
+  start: 'phase_start', download: 'phase_download', verify: 'phase_verify',
+  unpack: 'phase_unpack', backup: 'phase_backup', install: 'phase_install',
+  restart: 'phase_restart', restore: 'phase_restore',
+};
+let pollingUpdate = false;
+
+function phaseText(j) {
+  const label = T(PHASE_LABEL[j?.phase] || 'updating');
+  return typeof j?.elapsed === 'number' ? T('update_elapsed', label, j.elapsed) : label;
+}
+
+async function updateStatus() {
+  const r = await run('update status --json', { timeout: 20000, quiet: true });
+  return parseJSON((r.stdout || '').trim().split('\n').pop());
+}
+
+/** Waits for the detached worker to finish and returns its JSON result. */
+async function awaitUpdate(startedAt) {
+  const deadline = Date.now() + 20 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const j = await updateStatus();
+    if (j?.running) { busy(phaseText(j)); continue; }
+    if (j?.result) return j.result;
+    // The worker writes its first state file right after it is spawned; give it
+    // a moment before calling the start a failure.
+    if (Date.now() - startedAt < 15000) continue;
+    return { ok: false, message: T(j?.phase === 'interrupted' ? 'update_interrupted' : 'update_not_started') };
+  }
+  return { ok: false, message: T('update_timeout') };
+}
+
+async function startUpdate(args, failText) {
+  if (pollingUpdate) return null;
+  pollingUpdate = true;
+  busy(T('updating'));
+  const startedAt = Date.now();
+  const r = await run(args, { timeout: 20000, quiet: true });
+  const j = parseJSON((r.stdout || '').trim().split('\n').pop());
+  if (!j?.started) {
+    pollingUpdate = false;
+    busy();
+    toast(T('failed', j?.message || r.stderr || failText));
+    return null;
+  }
+  return startedAt;
+}
+
+/* Picks up an update that was started before this page was opened. */
+async function resumeUpdate() {
+  if (pollingUpdate) return;
+  pollingUpdate = true;
+  busy(T('updating'));
+  const res = await awaitUpdate(Date.now());
+  pollingUpdate = false;
+  busy();
+  toast(res?.ok ? `${T('done')}: ${res.message}` : T('failed', res?.message || T('update_interrupted')));
+  await refresh({ silent: true });
+}
 
 const actions = {
   refresh: () => refresh(),
@@ -843,21 +942,21 @@ const actions = {
     if (!u?.tlsVerified || !u.latest || !verGt(u.latest, S.data.module.tsVersion)) return;
     const body = `<p>${esc(T('update_confirm_body', u.latest))}</p>`;
     if (!(await confirmDialog(T('update_confirm_title'), body))) return;
-    busy(T('updating'));
-    const r = await run(`update apply ${q(u.latest)} --json`, { timeout: 900000, quiet: true });
+    const startedAt = await startUpdate(`update apply ${q(u.latest)} --detach --json`, T('update_not_started'));
+    if (startedAt == null) return;
+    const res = await awaitUpdate(startedAt);
     busy();
-    const j = parseJSON(r.stdout.trim().split('\n').pop());
-    toast(j?.ok ? `${T('done')}: ${j.message}` : T('failed', j?.message || r.stderr || r.errno));
+    toast(res?.ok ? `${T('done')}: ${res.message}` : T('failed', res?.message || T('update_interrupted')));
     await refresh({ silent: true });
   },
   async rollback() {
     const v = S.data?.module?.backupVersion;
     if (!v || !(await confirmDialog(T('rollback_to', v), `<p>${esc(T('rollback_confirm', v))}</p>`))) return;
-    busy(T('rollback_to', v));
-    const r = await run('rollback --json', { timeout: 120000, quiet: true });
+    const startedAt = await startUpdate('rollback --detach --json', T('update_not_started'));
+    if (startedAt == null) return;
+    const res = await awaitUpdate(startedAt);
     busy();
-    const j = parseJSON(r.stdout.trim().split('\n').pop());
-    toast(j?.ok ? j.message : T('failed', j?.message || r.stderr));
+    toast(res?.ok ? res.message : T('failed', res?.message || T('update_interrupted')));
     await refresh({ silent: true });
   },
   async 'save-hostname'() {
@@ -984,8 +1083,26 @@ const Mock = {
     if (arg === 'up') { s.status.BackendState = 'Running'; return ok(); }
     if (arg.startsWith('logs')) return ok(`2026-12-06 12:00:00 [INFO] supervisor started (pid 4240, root magisk)\n2026-12-06 12:00:00 [INFO] starting: tailscaled --statedir=/data/adb/${MODID}/state ...\n2026-12-06 12:00:01 [INFO] state: running`);
     if (arg.startsWith('update check')) { s.update = { current: '1.106.4', latest: '1.108.0', track: 'stable', available: true, checkedAt: s.daemon.now, downloader: 'curl', tlsVerified: true, error: '' }; return ok(JSON.stringify(s.update)); }
-    if (arg.startsWith('update apply')) { s.module.backupVersion = s.module.tsVersion; s.module.tsVersion = '1.108.0'; s.update = null; return ok('{"ok":true,"message":"updated 1.106.4 -> 1.108.0","version":"1.108.0"}'); }
-    if (arg.startsWith('rollback')) { s.module.tsVersion = s.module.backupVersion; s.module.backupVersion = ''; return ok('{"ok":true,"message":"rolled back"}'); }
+    if (arg.startsWith('update status')) {
+      if (!this.pending) return ok('{"running":false,"phase":"","version":"","since":null,"elapsed":null,"result":null}');
+      this.pending.step += 1;
+      if (this.pending.step < 3) {
+        return ok(JSON.stringify({ running: true, phase: this.pending.step === 1 ? 'download' : 'restart', version: '1.108.0', since: s.daemon.now - this.pending.step, elapsed: this.pending.step, result: null }));
+      }
+      this.pending = null;
+      s.module.backupVersion = s.module.tsVersion;
+      s.module.tsVersion = '1.108.0';
+      s.update = null;
+      return ok(JSON.stringify({ running: false, phase: 'done', version: '1.108.0', since: null, elapsed: 3, result: { ok: true, message: 'updated 1.106.4 -> 1.108.0', version: '1.108.0' } }));
+    }
+    if (arg.startsWith('update apply')) {
+      if (arg.includes('--detach')) { this.pending = { step: 0 }; return ok('{"ok":true,"started":true,"message":"started apply 1.108.0"}'); }
+      s.module.backupVersion = s.module.tsVersion; s.module.tsVersion = '1.108.0'; s.update = null; return ok('{"ok":true,"message":"updated 1.106.4 -> 1.108.0","version":"1.108.0"}');
+    }
+    if (arg.startsWith('rollback')) {
+      if (arg.includes('--detach')) { this.pending = { step: 0 }; return ok('{"ok":true,"started":true,"message":"started rollback"}'); }
+      s.module.tsVersion = s.module.backupVersion; s.module.backupVersion = ''; return ok('{"ok":true,"message":"rolled back"}');
+    }
     if (arg.startsWith('ts set')) {
       const m = arg.match(/--([a-z-]+)=([^']*)/);
       if (m) {

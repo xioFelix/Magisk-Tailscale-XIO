@@ -427,6 +427,15 @@ check "description shows the new version" wait_until 5 sh -c "sed -n 's/^descrip
 out=$(tsctl rollback --json | tail -n 1)
 check "rollback" test "$(jq_get "d['ok']" <<< "$out")" = True
 check "daemon back on 1.106.4" wait_until 10 grep -qx 1.106.4 "$MOCK/daemon_version"
+# A node that cannot reach the control server must not be mistaken for a broken
+# binary: it was offline before the update, so it is allowed to stay offline.
+echo NoState > "$MOCK/backend"
+out=$(tsctl update apply 1.200.0 --json 2>&1 | tail -n 1)
+check "an offline node is updated without a false rollback" test "$(jq_get "d['ok']" <<< "$out")" = True
+check "the offline node keeps the new binaries" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.200.0"
+echo Running > "$MOCK/backend"
+tsctl rollback > /dev/null 2>&1
+check "back on 1.106.4 after the offline update" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.106.4"
 echo NeedsLogin > "$MOCK/backend.1.200.0"
 echo 'changed state' > "$MOCK/state.1.200.0"
 out=$(tsctl update apply 1.200.0 --json 2>&1 | tail -n 1)
@@ -445,10 +454,39 @@ check "interrupted update blocks startup" grep -q 'interrupted update' <<< "$out
 out=$(tsctl rollback --json)
 check "interrupted update can be restored" test "$(jq_get "d['ok']" <<< "$out")" = True
 check "recovery marker cleared after verification" test ! -e "$DATA/backup/update-pending"
+
+echo "== detached quick update (the path the WebUI uses)"
+out=$(tsctl update status --json)
+check "update status is idle before an update" test "$(jq_get "str(d['running']) + '|' + d['phase']" <<< "$out")" = "False|"
+out=$(tsctl update apply 1.200.0 --detach --json)
+check "a detached update returns immediately" test "$(jq_get "str(d['started'])" <<< "$out")" = True
+check "the worker is reported as running" wait_until 10 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -q '\"running\":true'"
+out=$(tsctl update status --json)
+check "the worker reports a phase" grep -Eq '"phase":"(start|download|verify|unpack|backup|install|restart)"' <<< "$out"
+check "the detached update finishes" wait_until 60 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -Eq '\"phase\":\"(done|failed)\"'"
+out=$(tsctl update status --json)
+check "the detached update reports success" test "$(jq_get "str(d['result']['ok']) + '|' + d['phase']" <<< "$out")" = "True|done"
+check "the detached update installed 1.200.0" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.200.0"
+check "the quick update is logged" grep -q 'update: now on 1.200.0' "$DATA/logs/tsctl.log"
+out=$(tsctl rollback --detach --json)
+check "a detached rollback starts" test "$(jq_get "str(d['started'])" <<< "$out")" = True
+check "the detached rollback finishes" wait_until 60 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -Eq '\"phase\":\"(done|failed)\"'"
+check "the detached rollback restored 1.106.4" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.106.4"
+check "update checks are logged" grep -q 'update check: installed' "$DATA/logs/tsctl.log"
+
 echo 0000000000000000000000000000000000000000000000000000000000000000 > "$PK/stable/tailscale_1.200.0_$TARBALL_ARCH.tgz.sha256"
 out=$(tsctl update apply 1.200.0 --json 2>&1 | tail -n 1)
 check "checksum mismatch refused" test "$(jq_get "d['message']" <<< "$out")" = "checksum mismatch"
 check "binaries untouched after refusal" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.106.4"
+
+echo "== a failed detached update explains itself"
+out=$(tsctl update apply 1.200.0 --detach --json)
+check "a failing detached update still starts" test "$(jq_get "str(d['started'])" <<< "$out")" = True
+check "the failure reaches the status call" wait_until 60 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -q 'checksum mismatch'"
+out=$(tsctl update status --json)
+check "a failed worker is marked failed" test "$(jq_get "d['phase']" <<< "$out")" = failed
+check "the failure reason is in the log" grep -q 'update: checksum mismatch' "$DATA/logs/tsctl.log"
+check "a failed detached update leaves the binaries alone" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.106.4"
 
 echo "== conflicting tailscaled"
 tsctl stop > /dev/null
