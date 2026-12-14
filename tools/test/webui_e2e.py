@@ -120,7 +120,7 @@ with sync_playwright() as pw:
             page.click("#dialog-ok")
             page.wait_for_selector("[data-which=tsctl].active")
             page.wait_for_function("document.querySelector('#logbox').textContent.includes('curl 7')")
-            expect("download failed" in page.inner_text("#logbox"), "failure opens tsctl log")
+            expect("checksum download failed" in page.inner_text("#logbox"), "failure opens tsctl log")
             page.reload()
             page.wait_for_selector(".failure")
             expect("curl 7" in page.inner_text(".failure"), "failure stays visible after reopening")
@@ -131,6 +131,34 @@ with sync_playwright() as pw:
             expect(not page.is_visible("#dialog"), "escape closes failure dialog")
 
         if scheme == "light":
+            page.click("[data-action=sources]")
+            page.wait_for_timeout(850)
+            expect(page.input_value("#mirrors") == "https://dl.tailscale.com", "download defaults")
+            page.screenshot(path=str(OUT / "sources.png"))
+            page.fill("#mirrors", "https://mirror.example.org/ts\nhttps://dl.tailscale.com")
+            page.fill("#update-proxy", "http://user@example.org:8080")
+            page.click("[data-action=save-sources]")
+            expect(page.get_attribute("#update-proxy", "aria-invalid") == "true", "reject proxy userinfo")
+            page.fill("#update-proxy", "socks5h://127.0.0.1:1")
+            page.click("[data-action=test-proxy]")
+            page.wait_for_selector("#proxy-result.failure")
+            expect("curl 7" in page.inner_text("#proxy-result") and "端口" in page.inner_text("#proxy-result"),
+                   "failed proxy test identifies the connection issue")
+            expect(tsctl("config", "get", "UPDATE_PROXY").stdout.strip() == "", "test does not save changes")
+            page.screenshot(path=str(OUT / "proxy-failure.png"))
+            page.click("[data-action=save-sources]")
+            page.click("#dialog-cancel")
+            expect(tsctl("config", "get", "UPDATE_PROXY").stdout.strip() == "", "cancel keeps last proxy")
+            page.click("[data-action=save-sources]")
+            page.click("#dialog-ok")
+            page.wait_for_function("S.data.config.UPDATE_PROXY === 'socks5h://127.0.0.1:1'")
+            expect(tsctl("config", "get", "UPDATE_MIRRORS").stdout.strip() ==
+                   "https://mirror.example.org/ts,https://dl.tailscale.com", "save ordered mirrors")
+            page.click("[data-action=reset-sources]")
+            page.click("[data-action=save-sources]")
+            page.wait_for_function("S.data.config.UPDATE_PROXY === ''")
+            expect(tsctl("config", "get", "UPDATE_MIRRORS").stdout.strip() == "https://dl.tailscale.com",
+                   "reset and save restores default mirror and clears proxy")
             page.click("[data-nav=devices]")
             page.wait_for_selector("#peer-list")
             page.screenshot(path=str(OUT / "devices-light.png"), full_page=True)
@@ -234,7 +262,7 @@ with sync_playwright() as pw:
     }""")
     expect(page.get_attribute("#progress", "aria-valuenow") is None and
            page.inner_text("#transfer-size") == "4.0 KiB", "unknown size has no fake percentage")
-    expect("Attempt 2 of 3" in page.inner_text("#transfer-title"), "retry count shown")
+    expect("Attempt 2 of 3" in page.inner_text("#transfer-retry"), "retry count shown")
     expect(page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "320px layout fits")
     page.evaluate("busy()")
     page.click("[data-nav=settings]")
@@ -252,6 +280,42 @@ with sync_playwright() as pw:
            "reduced motion disables animations and haptics")
     expect(not errors, f"preview: no page errors {errors}")
     ctx.close()
+    # Stress translations, enlarged text, long unbroken labels and short viewports.
+    for locale, width, height, size in [("zh-CN", 320, 640, 24), ("en-US", 360, 740, 24),
+                                        ("en-US", 640, 320, 20), ("zh-CN", 768, 900, 16)]:
+        ctx = browser.new_context(viewport={"width": width, "height": height}, locale=locale,
+                                  reduced_motion="reduce", color_scheme="dark" if size == 24 else "light")
+        page = ctx.new_page()
+        page.goto((moddir / "webroot" / "index.html").as_uri())
+        page.wait_for_selector(".status-title")
+        page.evaluate("""size => {
+            document.documentElement.style.fontSize = size + 'px';
+            S.data.status.CurrentTailnet.Name = 'demo'.repeat(35);
+            S.data.status.Peer.a.DNSName = 'long'.repeat(24) + '.example.org';
+            S.data.status.Health = ['long'.repeat(50)];
+            render();
+        }""", size)
+        for tab in ("overview", "settings", "devices", "logs"):
+            page.click(f"[data-nav={tab}]")
+            page.wait_for_timeout(350)
+            issues = page.evaluate("""() => {
+                const bad = [];
+                if (document.documentElement.scrollWidth > innerWidth) bad.push('viewport');
+                for (const el of document.querySelectorAll(
+                    '.card,.field-head,.kv-row,.peer,.tabbar,.appbar,.btn-row,.logbox,.btn,.network-intro')) {
+                    if (!el.offsetWidth) continue;
+                    if (el.scrollWidth > el.clientWidth + 1) bad.push(el.className);
+                    const boxes = [...el.children].filter(c => c.offsetWidth).map(c => c.getBoundingClientRect());
+                    for (let i=0; i<boxes.length; i++) for (const b of boxes.slice(i+1)) {
+                        const a = boxes[i];
+                        if (Math.min(a.right,b.right)-Math.max(a.left,b.left)>1 &&
+                            Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1) bad.push('overlap ' + el.className);
+                    }
+                }
+                return bad;
+            }""")
+            expect(not issues, f"{locale} {width}px/{size}px {tab} layout {issues}")
+        ctx.close()
     browser.close()
 
 print(f"\n{len(failures)} failure(s); screenshots in {OUT}")

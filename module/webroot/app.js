@@ -13,6 +13,7 @@
 const MODID = 'tailscale_xio';
 const TSCTL = `/system/bin/sh /data/adb/modules/${MODID}/scripts/tsctl`;
 const REPO_URL = 'https://github.com/xioFelix/Magisk-Tailscale-XIO';
+const DEFAULT_MIRROR = 'https://dl.tailscale.com';
 const POLL_MS = 5000;
 
 /* ------------------------------------------------------------------ i18n */
@@ -20,6 +21,24 @@ const POLL_MS = 5000;
 const LANG = (navigator.language || 'en').toLowerCase().startsWith('zh') ? 'zh' : 'en';
 const I18N = {
   zh: {
+    proxy_hint: '请在“更新下载”中测试代理，检查代理和上游连接。', probe_preview: '预览模式无法测试代理，请在设备的 WebUI 中运行。', probe: '测试代理', probing: '正在通过代理检查官方版本列表…', probe_ok: '代理可用 · {0} · {1} 毫秒',
+    probe_alt: '主站未通过，已通过官方备用站。', probe_failed: '代理测试失败', save_anyway: '仍然保存',
+    probe_unsaved: '下载设置尚未保存。', probe_invalid: '请输入包含协议、主机和端口的代理地址。',
+    probe_unavailable: '系统 curl 不可用，请通过模块管理器更新。', probe_unsupported: '系统 curl 不支持此代理协议，请换用其他协议。',
+    probe_proxy_dns: '无法解析代理主机名，请检查地址和 DNS。', probe_target_dns: '无法解析官方域名，请检查 DNS。如果代理支持远程解析，可改用 socks5h。',
+    probe_connect: '无法连接代理，请检查地址、端口和代理服务是否已启动。', probe_timeout: '连接超时，请检查代理服务和上游网络。',
+    probe_auth: '代理要求认证。这里只支持免认证代理，请勿在地址里填写密码。', probe_denied: '代理拒绝了请求，请检查其访问规则。',
+    probe_tunnel: '代理无法建立 HTTPS 连接，请检查上游网络和代理规则。', probe_socks: 'SOCKS 握手失败，请核对协议、认证要求和上游连接。',
+    probe_response: '响应中没有有效的版本号，请检查网络登录页和代理规则。', probe_transport: '通信中断，请核对代理协议和端口。',
+    probe_http: '已收到服务器错误响应，请稍后重试。', probe_bridge: '无法读取测试结果，请检查 WebUI 宿主和模块版本。',
+    sources: '更新下载', primary: '官方主站', alternate: '官方备用站', mirror: '备用源 {0}',
+    sources_blurb: '先从 pkgs.tailscale.com 下载。版本和 SHA-256 只从 Tailscale 官方获取。',
+    mirrors: '压缩包备用镜像', mirror_help: '每行一个 HTTPS 根地址，最多 3 个。失败后按顺序尝试，留空仅用主站下载压缩包。',
+    proxy: '更新专用代理', update_proxy_help: '支持 HTTP、HTTPS、SOCKS5 和 SOCKS5h。留空直连，代理失败时不会切换直连。',
+    no_secrets: '请勿填写账号、密码、令牌或查询参数。', restore_defaults: '恢复默认', save_sources: '保存下载设置',
+    mirror_invalid: '请填写最多 3 个不同的 HTTPS 根地址，不含文件名、账号或参数。',
+    proxy_invalid: '请使用协议、主机名和端口，例如 socks5h://127.0.0.1:1080。',
+    source_saved: '已保存，下次检查或更新时生效。', no_matches: '没有匹配的设备',
     tab_overview: '概览', tab_devices: '设备', tab_settings: '设置', tab_logs: '日志',
     preview: '预览模式：没有检测到 KernelSU WebUI 接口，下面是示例数据。',
     load_failed: '读取状态失败', retry: '重试',
@@ -97,6 +116,24 @@ const I18N = {
     ago_s: '{0} 秒前', ago_m: '{0} 分钟前', ago_h: '{0} 小时前', ago_d: '{0} 天前', never: '从未',
   },
   en: {
+    proxy_hint: 'Use Test proxy in Update downloads to check the proxy and its upstream connection.', probe_preview: 'Open the on-device WebUI to run a real check.', probe: 'Test proxy', probing: 'Checking the official release list through the proxy…', probe_ok: 'Proxy works · {0} · {1} ms',
+    probe_alt: 'Primary check failed. Official fallback succeeded.', probe_failed: 'Proxy test failed', save_anyway: 'Save anyway',
+    probe_unsaved: 'Download settings have not been saved.', probe_invalid: 'Enter a proxy scheme, host and port.',
+    probe_unavailable: 'System curl is unavailable. Update through your root manager.', probe_unsupported: 'System curl does not support this protocol. Try another one.',
+    probe_proxy_dns: 'Cannot resolve the proxy host. Check its name and DNS.', probe_target_dns: 'Cannot resolve the official host. Check DNS or use socks5h for remote resolution.',
+    probe_connect: 'Cannot reach the proxy. Check the host, port and whether the service is running.', probe_timeout: 'Timed out. Check the proxy and its upstream connection.',
+    probe_auth: 'Authentication required. Use a proxy without credentials. Do not paste passwords here.', probe_denied: 'The proxy denied access. Check its rules.',
+    probe_tunnel: 'HTTPS tunnelling failed. Check the upstream connection and proxy rules.', probe_socks: 'SOCKS handshake failed. Check protocol, authentication requirements and upstream access.',
+    probe_response: 'Missing release version. Check for a network sign-in page or proxy rule.', probe_transport: 'Connection interrupted. Check the proxy scheme and port.',
+    probe_http: 'The server returned an error. Try again later.', probe_bridge: 'No valid test result. Check the WebUI host and module version.',
+    sources: 'Update downloads', primary: 'Official', alternate: 'Official fallback', mirror: 'Fallback {0}',
+    sources_blurb: 'Downloads start at pkgs.tailscale.com. Only Tailscale supplies versions and SHA-256 checksums.',
+    mirrors: 'Archive mirrors', mirror_help: 'One HTTPS base URL per line, up to three. Tried in order on failure. Leave empty to download archives from the primary only.',
+    proxy: 'Update proxy', update_proxy_help: 'HTTP, HTTPS, SOCKS5 or SOCKS5h. Leave empty for direct access. Proxy errors stop the request.',
+    no_secrets: 'Omit usernames, passwords, tokens and query parameters.', restore_defaults: 'Reset to defaults', save_sources: 'Save downloads',
+    mirror_invalid: 'Use up to three distinct HTTPS roots without file names, credentials or parameters.',
+    proxy_invalid: 'Use a scheme, host and port, such as socks5h://127.0.0.1:1080.',
+    source_saved: 'Saved for the next check or update.', no_matches: 'No matching devices',
     tab_overview: 'Overview', tab_devices: 'Devices', tab_settings: 'Settings', tab_logs: 'Logs',
     preview: 'Preview mode: no KernelSU WebUI bridge found, showing sample data.',
     load_failed: 'Could not read the status', retry: 'Retry',
@@ -591,7 +628,9 @@ function versionCard(d) {
   }
   if (m.backupVersion) buttons.push(btn('rollback', T('rollback_to', m.backupVersion), 'ghost'));
   return `<section class="card">
-    <h3>${esc(T('versions'))}</h3>
+    <div class="version-head"><h3>${esc(T('versions'))}</h3>
+      <button class="source-link" data-action="sources">${esc(T('sources'))}<span aria-hidden="true"> ›</span></button>
+    </div>
     <div class="kv">${rows.join('')}</div>
     <div class="btn-row">${buttons.join('')}</div>
     <p class="small muted">${esc(T('update_hint'))}</p>
@@ -635,11 +674,12 @@ function renderDevices() {
     </div>`;
   };
   const online = list.filter((p) => p.Online).length;
+  const matches = list.filter(match);
   $('#peer-list').innerHTML = `
     <p class="small muted" style="margin-top:0">${esc(T('online_count', online, list.length))}</p>
     ${st?.Self && match(st.Self) ? row(st.Self, true) : ''}
-    ${list.filter(match).map((p) => row(p, false)).join('')}
-    ${!list.length ? `<p class="muted">${esc(T('no_devices'))}</p>` : ''}`;
+    ${matches.map((p) => row(p, false)).join('')}
+    ${!matches.length && !(st?.Self && match(st.Self)) ? `<p class="muted">${esc(T(f ? 'no_matches' : 'no_devices'))}</p>` : ''}`;
 }
 
 function sw(id, checked, { disabled = false } = {}) {
@@ -686,6 +726,32 @@ function renderSettings() {
       ${field(T('webclient'), sw('pref-webclient', p.RunWebClient, { disabled: dis }), T('webclient_help'))}
     </section>`;
 
+  const downloadSection = `
+    <section class="card network" id="update-network" tabindex="-1" aria-label="${esc(T('sources'))}">
+      <div class="network-intro">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v2a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-2"/></svg>
+        <div><h3>${esc(T('sources'))}</h3><div class="small">${esc(T('sources_blurb'))}</div></div>
+      </div>
+      ${field(T('track'), `<select class="input" id="sel-UPDATE_TRACK" style="width:auto">${['stable', 'unstable'].map((v) => `<option ${v === c.UPDATE_TRACK ? 'selected' : ''}>${v}</option>`).join('')}</select>`)}
+      <div class="field">
+        <label class="field-label" for="mirrors">${esc(T('mirrors'))}</label>
+        <div class="field-help" id="mirror-help">${esc(T('mirror_help'))}</div>
+        <textarea class="input mono" id="mirrors" rows="3" spellcheck="false" autocomplete="off" autocapitalize="off"
+          aria-describedby="mirror-help source-errors" placeholder="https://mirror.example.org/tailscale">${esc((c.UPDATE_MIRRORS ?? DEFAULT_MIRROR).split(',').join('\n'))}</textarea>
+      </div>
+      <div class="field">
+        <label class="field-label" for="update-proxy">${esc(T('proxy'))}</label>
+        <div class="field-help" id="proxy-help">${esc(T('update_proxy_help'))}</div>
+        <input class="input mono" id="update-proxy" type="url" spellcheck="false" autocomplete="off" autocapitalize="off"
+          aria-describedby="proxy-help source-errors" placeholder="socks5h://127.0.0.1:1080" value="${esc(c.UPDATE_PROXY)}">
+        <div class="field-help">${esc(T('no_secrets'))}</div>
+        ${btn('test-proxy', T('probe'), 'test-proxy')}
+        <div id="proxy-result" role="status" hidden></div>
+      </div>
+      <div id="source-errors" role="alert"></div>
+      <div class="btn-row">${btn('reset-sources', T('restore_defaults'), 'ghost')}${btn('save-sources', T('save_sources'), 'primary grow')}</div>
+    </section>`;
+
   const modSection = `
     <div class="section-title">${esc(T('sec_module'))}</div>
     <section class="card">
@@ -694,7 +760,6 @@ function renderSettings() {
       ${field(T('port'), '', T('port_help'), `<div class="inline"><input class="input mono" id="addr-TS_PORT" inputmode="numeric" value="${esc(c.TS_PORT)}">${btn('save-cfg', T('save'), '', 'data-key="TS_PORT" data-re="port"')}</div>`)}
       ${field(T('no_logs'), sw('cfg-TS_NO_LOGS', c.TS_NO_LOGS === '1'), T('no_logs_help'))}
       ${field(T('verbose'), `<select class="input" id="sel-TS_VERBOSE" style="width:auto">${[0, 1, 2].map((v) => `<option ${String(v) === c.TS_VERBOSE ? 'selected' : ''}>${v}</option>`).join('')}</select>`)}
-      ${field(T('track'), `<select class="input" id="sel-UPDATE_TRACK" style="width:auto">${['stable', 'unstable'].map((v) => `<option ${v === c.UPDATE_TRACK ? 'selected' : ''}>${v}</option>`).join('')}</select>`)}
       ${field(T('haptics'), sw('haptics', haptics), T('haptics_help'))}
       ${field(T('desc_status'), sw('cfg-STATUS_IN_DESCRIPTION', c.STATUS_IN_DESCRIPTION === '1'))}
       ${field(T('keep_data'), sw('cfg-KEEP_DATA_ON_UNINSTALL', c.KEEP_DATA_ON_UNINSTALL === '1'), T('keep_data_help'))}
@@ -726,8 +791,8 @@ function renderSettings() {
       <div class="btn-row">${btn('open-repo', T('project'))}</div>
     </section>`;
 
-  el.innerHTML = tsSection + modSection + acctSection + about;
-  el.querySelectorAll('.switch input').forEach((input) => {
+  el.innerHTML = tsSection + downloadSection + modSection + acctSection + about;
+  el.querySelectorAll('.switch input, .field select, .inline input').forEach((input) => {
     input.setAttribute('aria-label', $('.field-label', input.closest('.field')).textContent);
   });
 }
@@ -902,14 +967,18 @@ function showProgress({ phase, elapsed, version, download }) {
   }
   const size = Number.isFinite(download?.bytes) ? formatBytes(download.bytes) + (known ? ` / ${formatBytes(download.total)}` : '') : '';
   const retry = download?.attempt > 1 ? T('attempt', download.attempt, download.tries) : '';
-  $('#transfer-title').textContent = [`Tailscale ${version || ''}`, retry].filter(Boolean).join(' · ');
+  const source = download?.source || '';
+  const origin = /^mirror[1-3]$/.test(source) ? T('mirror', source.slice(-1)) :
+    ['primary', 'alternate'].includes(source) ? T(source) : '';
+  $('#transfer-title').textContent = [`Tailscale ${version || ''}`, origin].filter(Boolean).join(' · ');
+  $('#transfer-retry').textContent = retry;
   $('#transfer-size').textContent = size;
   $('#transfer-elapsed').textContent = elapsed == null ? '' : T('elapsed', elapsed);
 }
 
 function failureDetails(message) {
   const code = /curl (\d+):/.exec(message)?.[1];
-  const hint = message === 'checksum mismatch' ? 'err_hash' : ({
+  const hint = /via proxy/.test(message) ? 'proxy_hint' : message === 'checksum mismatch' ? 'err_hash' : ({
     6: 'err_network', 7: 'err_network', 22: 'err_http', 23: 'err_storage',
     28: 'err_timeout', 35: 'err_tls', 60: 'err_tls', 77: 'err_tls',
   })[code];
@@ -983,6 +1052,59 @@ async function runUpdate(args, version) {
   }
 }
 
+function validEndpoint(value, proxy) {
+  const match = /^(https?|socks5h?):\/\/([a-z0-9.-]+)(?::([0-9]{1,5}))?([/a-z0-9._-]*)$/i.exec(value);
+  if (!match || value.length > 256) return false;
+  const [, scheme, host, port, path] = match;
+  if (/^[.-]|[.-]$|\.\./.test(host) || (port && (+port === 0 || +port > 65535))) return false;
+  if (proxy) return !!port && !path && scheme === scheme.toLowerCase();
+  return scheme === 'https' && (!path || path.startsWith('/')) && !/\/(\.{1,2}\/|\/)|\.tgz\/$/i.test(path + '/');
+}
+
+function sourceError(input, message) {
+  input.classList.add('invalid');
+  input.setAttribute('aria-invalid', 'true');
+  $('#source-errors').textContent = message;
+  input.focus();
+}
+
+async function testProxy() {
+  const input = $('#update-proxy');
+  const value = input.value.trim();
+  if (!validEndpoint(value, true)) {
+    sourceError(input, T('proxy_invalid'));
+    return false;
+  }
+  const result = $('#proxy-result');
+  result.hidden = true;
+  delete result.dataset.verified;
+  busy(T('probing'));
+  const r = await run(`update test-proxy ${q(value)} --json`, { timeout: 25000, quiet: true });
+  busy();
+  const j = lastJson(r);
+  const ok = r.errno === 0 && j?.ok === true;
+  result.className = ok ? 'success' : 'failure';
+  if (ok) {
+    result.dataset.verified = String(Date.now());
+    const alternate = j.source === 'alternate';
+    result.textContent = [T('probe_ok', T(alternate ? 'alternate' : 'primary'), j.ms),
+      alternate ? T('probe_alt') : ''].filter(Boolean).join(' ');
+  } else {
+    const reason = j?.reason;
+    const key = ['storage', 'tls'].includes(reason) ? `err_${reason}` : `probe_${reason}`;
+    const details = [j?.curl && `curl ${j.curl}`, j?.connect >= 400 && `CONNECT ${j.connect}`,
+      j?.http >= 400 && `HTTP ${j.http}`].filter(Boolean).join(' · ');
+    result.textContent = [T('probe_failed'), T(I18N.en[key] ? key : 'probe_bridge'), details].filter(Boolean).join(' · ');
+    vibrate([18, 45, 18]);
+  }
+  result.hidden = false;
+  const actions = $('#update-network .btn-row');
+  const available = innerHeight - $('nav').offsetHeight - $('header').offsetHeight - 32;
+  const bothFit = actions.getBoundingClientRect().bottom - result.getBoundingClientRect().top < available;
+  (bothFit ? actions : result).scrollIntoView({ block: 'nearest' });
+  return ok;
+}
+
 const actions = {
   refresh: () => refresh(),
   async start() { busy(T('start')); const r = await run('start', { timeout: 40000 }); busy(); await after(r); },
@@ -1012,6 +1134,7 @@ const actions = {
     const inp = $('#authkey');
     const key = (inp?.value || '').trim();
     if (!RE.authkey.test(key)) { inp?.classList.add('invalid'); toast(T('invalid')); return; }
+    inp.value = '';
     busy(T('login'));
     const r = await exec(`printf '%s\\n' ${q(key)} | ${TSCTL} login --authkey-stdin --json`, 120000).catch((e) => ({ errno: -1, stdout: '', stderr: String(e) }));
     busy();
@@ -1029,6 +1152,44 @@ const actions = {
   },
   copy: (el) => copyText(el.dataset.value || ''),
   'open-repo': () => openUrl(REPO_URL),
+  sources() {
+    switchTab('settings');
+    const card = $('#update-network');
+    card.focus({ preventScroll: true });
+    card.scrollIntoView({ block: 'start', behavior: reducedMotion.matches ? 'instant' : 'smooth' });
+  },
+  'test-proxy': testProxy,
+  'reset-sources'() {
+    $('#mirrors').value = DEFAULT_MIRROR;
+    $('#update-proxy').value = '';
+    for (const input of [$('#mirrors'), $('#update-proxy')]) input.dispatchEvent(new Event('input', { bubbles: true }));
+  },
+  async 'save-sources'() {
+    const box = $('#mirrors');
+    const input = $('#update-proxy');
+    const mirrors = box.value.split('\n').map((v) => v.trim().replace(/\/$/, '')).filter(Boolean);
+    const proxy = input.value.trim();
+    if (mirrors.length > 3 || new Set(mirrors).size !== mirrors.length ||
+        mirrors.some((v) => !validEndpoint(v, false) || v === 'https://pkgs.tailscale.com')) {
+      sourceError(box, T('mirror_invalid'));
+      return;
+    }
+    if (proxy && !validEndpoint(proxy, true)) { sourceError(input, T('proxy_invalid')); return; }
+    const verified = Number($('#proxy-result').dataset.verified || 0);
+    if (proxy && proxy !== S.data.config.UPDATE_PROXY && Date.now() - verified > 30000 && !(await testProxy())) {
+      const detail = $('#proxy-result').textContent.replace(`${T('probe_failed')} · `, '');
+      if (!(await confirmDialog(T('probe_failed'), `<p>${esc(detail)}</p><p>${esc(T('probe_unsaved'))}</p>`,
+        { danger: true, okText: T('save_anyway') }))) return;
+    }
+    busy(T('save_sources'));
+    const r = await run(`config set UPDATE_MIRRORS ${q(mirrors.join(','))} UPDATE_PROXY ${q(proxy)}`, { quiet: true });
+    busy();
+    if (r.errno !== 0) { $('#source-errors').textContent = T('failed', r.stderr || r.errno); return; }
+    box.value = mirrors.join('\n');
+    input.value = proxy;
+    toast(T('source_saved'));
+    await refresh({ silent: true });
+  },
   async 'check-update'() {
     busy(T('check_update'));
     const r = await run('update check --json', { timeout: 60000, quiet: true });
@@ -1154,12 +1315,12 @@ const Mock = {
     this.state = {
       module: { id: MODID, version: 'v1.106.4-r1', versionCode: 2026120601, tsVersion: '1.106.4', backupVersion: '', root: 'magisk', modDir: `/data/adb/modules/${MODID}`, dataDir: `/data/adb/${MODID}`, socket: `/data/adb/${MODID}/run/tailscaled.sock` },
       daemon: { state: 'running', pid: 4242, supervisorPid: 4240, startedAt: now - 9240, restarts: 0, lastExit: '', now },
-      config: { TS_TUN: 'userspace-networking', TS_PORT: '41641', TS_SOCKS5: '0', TS_SOCKS5_ADDR: '127.0.0.1:1055', TS_HTTP_PROXY: '0', TS_HTTP_PROXY_ADDR: '127.0.0.1:1056', TS_NO_LOGS: '1', TS_VERBOSE: '0', TS_EXTRA_ARGS: '', UPDATE_TRACK: 'stable', STATUS_IN_DESCRIPTION: '1', KEEP_DATA_ON_UNINSTALL: '1', LOG_MAX_KB: '1024' },
+      config: { TS_TUN: 'userspace-networking', TS_PORT: '41641', TS_SOCKS5: '0', TS_SOCKS5_ADDR: '127.0.0.1:1055', TS_HTTP_PROXY: '0', TS_HTTP_PROXY_ADDR: '127.0.0.1:1056', TS_NO_LOGS: '1', TS_VERBOSE: '0', TS_EXTRA_ARGS: '', UPDATE_TRACK: 'stable', UPDATE_MIRRORS: DEFAULT_MIRROR, UPDATE_PROXY: '', STATUS_IN_DESCRIPTION: '1', KEEP_DATA_ON_UNINSTALL: '1', LOG_MAX_KB: '1024' },
       status: {
         Version: '1.106.4-t495fc46e0', BackendState: 'Running', AuthURL: '', TailscaleIPs: ['100.101.102.103', 'fd7a:115c:a1e0::1'],
-        Self: { ID: 'n0', HostName: 'oneplus-15t', DNSName: 'oneplus-15t.tail1234.ts.net.', OS: 'linux', UserID: 1, TailscaleIPs: ['100.101.102.103', 'fd7a:115c:a1e0::1'], Online: true },
-        Health: [], MagicDNSSuffix: 'tail1234.ts.net', CurrentTailnet: { Name: 'example@github', MagicDNSSuffix: 'tail1234.ts.net' },
-        User: { 1: { LoginName: 'example@github' } },
+        Self: { ID: 'n0', HostName: 'demo-phone', DNSName: 'demo-phone.tail1234.ts.net.', OS: 'linux', UserID: 1, TailscaleIPs: ['100.101.102.103', 'fd7a:115c:a1e0::1'], Online: true },
+        Health: [], MagicDNSSuffix: 'tail1234.ts.net', CurrentTailnet: { Name: 'demo@example.org', MagicDNSSuffix: 'tail1234.ts.net' },
+        User: { 1: { LoginName: 'demo@example.org' } },
         Peer: {
           a: peer('n1', 'iphone', 'iOS', '100.88.12.4', { CurAddr: '192.168.1.20:41641', Active: true }),
           b: peer('n2', 'macbook', 'macOS', '100.71.3.9'),
@@ -1186,6 +1347,7 @@ const Mock = {
     if (arg === 'down') { s.status.BackendState = 'Stopped'; return ok(); }
     if (arg === 'up') { s.status.BackendState = 'Running'; return ok(); }
     if (arg.startsWith('logs')) return ok(`2026-12-06 12:00:00 [INFO] supervisor started (pid 4240, root magisk)\n2026-12-06 12:00:00 [INFO] starting: tailscaled --statedir=/data/adb/${MODID}/state ...\n2026-12-06 12:00:01 [INFO] state: running`);
+    if (arg.startsWith('update test-proxy')) return ok(JSON.stringify({ ok: false, reason: 'preview' }));
     if (arg.startsWith('update check')) { s.update = { current: s.module.tsVersion, latest: '1.108.0', track: s.config.UPDATE_TRACK, available: verGt('1.108.0', s.module.tsVersion), checkedAt: s.daemon.now, downloader: 'curl', tlsVerified: true, error: '' }; return ok(JSON.stringify(s.update)); }
     if (arg.startsWith('update status')) {
       if (!this.pending) return ok('{"running":false,"phase":"","version":"","since":null,"elapsed":null,"result":null}');
@@ -1193,7 +1355,7 @@ const Mock = {
       const step = ++this.pending.step;
       const phase = rollback ? 'restore' : step < 4 ? 'download' : 'restart';
       if (step < (rollback ? 2 : 5)) {
-        const download = phase === 'download' ? { bytes: step * 10485760, total: 41943040, attempt: 1, tries: 3 } : null;
+        const download = phase === 'download' ? { bytes: step * 10485760, total: 41943040, attempt: 1, tries: 3, source: 'primary' } : null;
         return ok(JSON.stringify({ running: true, phase, version, elapsed: step, download }));
       }
       this.pending = null;
@@ -1224,8 +1386,7 @@ const Mock = {
       return ok();
     }
     if (arg.startsWith('config set')) {
-      const m = arg.match(/^config set (\w+) '([^']*)'/);
-      if (m) s.config[m[1]] = m[2];
+      for (const [, key, value] of arg.matchAll(/(\w+) '([^']*)'/g)) s.config[key] = value;
       return ok('saved');
     }
     return ok();
@@ -1235,6 +1396,16 @@ const Mock = {
 /* ------------------------------------------------------------------- boot */
 
 function init() {
+  if (window.ResizeObserver) {
+    const observer = new ResizeObserver((entries) => {
+      for (const { target } of entries) {
+        const key = target.matches('header') ? '--header-height' : '--nav-height';
+        document.documentElement.style.setProperty(key, `${target.offsetHeight}px`);
+      }
+    });
+    observer.observe($('header'));
+    observer.observe($('nav'));
+  }
   document.documentElement.lang = LANG === 'zh' ? 'zh-CN' : 'en';
   document.querySelectorAll('[data-i18n]').forEach((n) => { n.textContent = T(n.dataset.i18n); });
   document.addEventListener('click', (e) => {
@@ -1251,6 +1422,12 @@ function init() {
   document.addEventListener('input', (e) => {
     if (e.target.id === 'peer-filter') { S.filter = e.target.value; renderDevices(); }
     e.target.classList?.remove('invalid');
+    e.target.removeAttribute('aria-invalid');
+    if (['update-proxy', 'sel-UPDATE_TRACK'].includes(e.target.id)) {
+      $('#proxy-result').hidden = true;
+      delete $('#proxy-result').dataset.verified;
+    }
+    if (e.target.closest('#update-network')) $('#source-errors').textContent = '';
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh({ silent: true }); });
   setInterval(() => {
