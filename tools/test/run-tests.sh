@@ -378,6 +378,8 @@ PK=$T/pkgs
 mkdir -p "$PK/stable"
 make_mocks "$PK/build/tailscale_1.200.0_$TARBALL_ARCH" 1.200.0
 make_mocks "$PK/build/tailscale_1.300.0_$TARBALL_ARCH" 1.300.0 crash
+# Enough incompressible data to observe curl writing to disk before EOF.
+head -c 262144 /dev/urandom > "$PK/build/tailscale_1.200.0_$TARBALL_ARCH/padding"
 for v in 1.200.0 1.300.0; do
   name=tailscale_${v}_$TARBALL_ARCH
   tar -czf "$PK/stable/$name.tgz" -C "$PK/build" "$name"
@@ -392,9 +394,29 @@ import http.server
 import pathlib
 import ssl
 import sys
+import time
 
 directory = pathlib.Path(sys.argv[1])
-handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+
+
+class Packages(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if not (self.path.endswith(".tgz") and (directory / "drop").exists()):
+            return super().do_GET()
+        body = pathlib.Path(self.translate_path(self.path)).read_bytes()
+        start = 65536 if self.headers.get("Range") == "bytes=65536-" else 0
+        self.send_response(206 if start else 200)
+        if start:
+            self.send_header("Content-Range", f"bytes {start}-{len(body)-1}/{len(body)}")
+        self.send_header("Content-Length", str(len(body) - start))
+        self.end_headers()
+        self.wfile.write(body[start:start + 65536])
+        time.sleep(2)
+        if start:
+            self.wfile.write(body[start + 65536:])
+
+
+handler = functools.partial(Packages, directory=directory)
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
@@ -410,6 +432,7 @@ out=$(TSX_PKGS_BASE=http://127.0.0.1:$PORT tsctl update check --json 2> /dev/nul
 check "plain HTTP is refused" test "$(jq_get "d['tlsVerified'] or d['available']" <<< "$out")" = False
 out=$(tsctl update check --json 2> /dev/null)
 check "untrusted TLS certificate is refused" test "$(jq_get "d['tlsVerified'] or d['available']" <<< "$out")" = False
+check "release list error includes curl code" grep -q "release list: curl 60" <<< "$out"
 export CURL_CA_BUNDLE=$PK/cert.pem
 out=$(tsctl update check --json)
 check "update check finds 1.200.0" test "$(jq_get "str(d['available']) + d['latest']" <<< "$out")" = "True1.200.0"
@@ -458,16 +481,27 @@ check "recovery marker cleared after verification" test ! -e "$DATA/backup/updat
 echo "== detached quick update (the path the WebUI uses)"
 out=$(tsctl update status --json)
 check "update status is idle before an update" test "$(jq_get "str(d['running']) + '|' + d['phase']" <<< "$out")" = "False|"
+touch "$PK/drop"
+size=$(stat -c %s "$PK/stable/tailscale_1.200.0_$TARBALL_ARCH.tgz")
 out=$(tsctl update apply 1.200.0 --detach --json)
 check "a detached update returns immediately" test "$(jq_get "str(d['started'])" <<< "$out")" = True
 check "the worker is reported as running" wait_until 10 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -q '\"running\":true'"
 out=$(tsctl update status --json)
 check "the worker reports a phase" grep -Eq '"phase":"(start|download|verify|unpack|backup|install|restart)"' <<< "$out"
+out=$(tsctl update apply 1.200.0 --detach --json)
+check "second detached start cannot overwrite worker status" grep -q 'already running' <<< "$out"
+has_progress() {
+  tsctl update status --json | grep -Fq "\"bytes\":$1,\"total\":$size,\"attempt\":$2"
+}
+check "real bytes and content length during download" wait_until 5 has_progress 65536 1
+check "resumed bytes and full content-range total" wait_until 10 has_progress 131072 2
+rm -f "$PK/drop"
 check "the detached update finishes" wait_until 60 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -Eq '\"phase\":\"(done|failed)\"'"
 out=$(tsctl update status --json)
 check "the detached update reports success" test "$(jq_get "str(d['result']['ok']) + '|' + d['phase']" <<< "$out")" = "True|done"
 check "the detached update installed 1.200.0" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.200.0"
 check "the quick update is logged" grep -q 'update: now on 1.200.0' "$DATA/logs/tsctl.log"
+echo 'online state' > "$DATA/backup/update-pending"
 out=$(tsctl rollback --detach --json)
 check "a detached rollback starts" test "$(jq_get "str(d['started'])" <<< "$out")" = True
 check "the detached rollback finishes" wait_until 60 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -Eq '\"phase\":\"(done|failed)\"'"
@@ -479,14 +513,34 @@ out=$(tsctl update apply 1.200.0 --json 2>&1 | tail -n 1)
 check "checksum mismatch refused" test "$(jq_get "d['message']" <<< "$out")" = "checksum mismatch"
 check "binaries untouched after refusal" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.106.4"
 
+echo "== download metadata"
+# A redirect's size is unrelated to the final chunked response.
+out=$("$BB" sh -s -- "$MODDIR" "$T" <<'SH'
+  MODDIR=$1
+  . "$MODDIR/scripts/common.sh"
+  . "$MODDIR/scripts/update.sh"
+  UPDATE_TRANSFER=$2/metadata
+  echo "1 3 $2/sample" > "$UPDATE_TRANSFER"
+  printf abc > "$2/sample"
+  printf "HTTP/1.1 302 Found\r\nContent-Length: 91\r\n\r\nHTTP/2 200\r\nTransfer-Encoding: chunked\r\n\r\n" > "$2/sample.headers"
+  download_json
+SH
+)
+check "redirect size ignored for unknown length" test "$(jq_get "d['total'] is None and d['bytes'] == 3" <<< "$out")" = True
+
 echo "== a failed detached update explains itself"
 out=$(tsctl update apply 1.200.0 --detach --json)
 check "a failing detached update still starts" test "$(jq_get "str(d['started'])" <<< "$out")" = True
 check "the failure reaches the status call" wait_until 60 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -q 'checksum mismatch'"
 out=$(tsctl update status --json)
 check "a failed worker is marked failed" test "$(jq_get "d['phase']" <<< "$out")" = failed
+check "WebUI retains the last worker failure" test "$(tsctl webui-state | jq_get "d['lastUpdate']['message']")" = "checksum mismatch"
 check "the failure reason is in the log" grep -q 'update: checksum mismatch' "$DATA/logs/tsctl.log"
 check "a failed detached update leaves the binaries alone" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.106.4"
+
+out=$(TSX_DL_TRIES=1 tsctl update apply 1.404.0 --json)
+check "failed download reports curl and HTTP codes" grep -Eq 'download failed: curl 22: .*404' <<< "$out"
+check "download progress metadata cleaned up" test ! -e "$DATA/run/update.transfer"
 
 echo "== conflicting tailscaled"
 tsctl stop > /dev/null

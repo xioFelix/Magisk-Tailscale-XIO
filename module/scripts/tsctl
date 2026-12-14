@@ -35,7 +35,7 @@ POLL_INTERVAL=${TSX_POLL_INTERVAL:-10}
 die() { echo "tsctl: $*" >&2; exit 1; }
 
 run_self_detached() (
-  exec 9>&-
+  exec 7>&- 9>&-
   # shellcheck disable=SC2046
   spawn_detached $(self_shell) "$SELF" "$@"
 )
@@ -530,6 +530,8 @@ cmd_webui_state() {
   local prop="$MODDIR/module.prop" tp sp status prefs upd started restarts last_exit bkv
   tp=$(tailscaled_pid)
   sp=$(supervisor_pid)
+  local last_update=null
+  [ ! -s "$UPDATE_RESULT" ] || last_update=$(json_or_null "$(cat "$UPDATE_RESULT")")
   status=null prefs=null upd=null
   if [ -n "$tp" ]; then
     status=$(json_or_null "$(ts_cli status --json 2> /dev/null)")
@@ -549,7 +551,7 @@ cmd_webui_state() {
   printf '"daemon":{"state":"%s","pid":%s,"supervisorPid":%s,"startedAt":%s,"restarts":%s,"lastExit":%s,"now":%s},' \
     "$(daemon_state)" "$(json_num "$tp")" "$(json_num "$sp")" "$(json_num "$started")" \
     "$(json_num "${restarts:-0}")" "$(json_str "$last_exit")" "$(now)"
-  printf '"config":%s,"status":%s,"prefs":%s,"update":%s}\n' "$(config_json)" "$status" "$prefs" "$upd"
+  printf '"config":%s,"status":%s,"prefs":%s,"update":%s,"lastUpdate":%s}\n' "$(config_json)" "$status" "$prefs" "$upd" "$last_update"
 }
 
 # ---------------------------------------------------------------------------

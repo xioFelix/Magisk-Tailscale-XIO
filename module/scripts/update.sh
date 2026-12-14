@@ -21,7 +21,7 @@ fi
 UPDATE_CACHE=$RUN_DIR/update.json
 DL_TRIES=${TSX_DL_TRIES:-3}
 DL_ERR=
-DL_ERR_FILE=$RUN_DIR/dl.err
+UPDATE_TRANSFER=$RUN_DIR/update.transfer
 
 # Match the ABI selected during installation, including 32-bit Android
 # userspace on a 64-bit kernel. Older installations have no ARCH file.
@@ -55,44 +55,73 @@ pick_downloader() {
 
 # One curl run. stderr goes to a file so that a failure can be explained in the
 # log and in the WebUI instead of a generic "download failed".
-# shellcheck disable=SC2086 # ${3:+-C -} is two words on purpose
-dl_once() { # URL OUT [RESUME]
-  local url="$1" out="$2" resume="$3"
+dl_once() { # URL OUT TIMEOUT [RESUME]
+  local url="$1" out="$2" limit="$3" resume="$4"
+  set -- "$DL_TOOL" -q --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    -fsSL --connect-timeout 15 --max-time "$limit" -o "$out"
+  [ -z "$resume" ] || set -- "$@" -C -
+  case $out in *.tgz) set -- "$@" -D "$out.headers" ;; esac
   if is_android; then
     # Keep the platform CA store and ignore user curlrc, proxy and CA settings.
-    env -i PATH=/system/bin "$DL_TOOL" -q --proto '=https' --proto-redir '=https' --tlsv1.2 \
-      -fsSL --connect-timeout 15 --max-time 900 ${resume:+-C -} -o "$out" "$url" 2> "$DL_ERR_FILE"
-  else
-    "$DL_TOOL" -q --proto '=https' --proto-redir '=https' --tlsv1.2 \
-      -fsSL --connect-timeout 15 --max-time 900 ${resume:+-C -} -o "$out" "$url" 2> "$DL_ERR_FILE"
+    set -- env -i PATH=/system/bin "$@"
   fi
+  "$@" "$url" 2> "$out.err"
 }
 
-# A phone on mobile data drops TLS connections often enough that a single
-# attempt is not good enough: retry a few times and resume the partial file.
+# Restrict resumption to the archive. Metadata requests must fit within the
+# WebUI bridge timeout (three 15-second attempts and two short waits).
 dl() { # URL OUT
-  local url="$1" out="$2" n=1 rc
+  local url="$1" out="$2" n=1 rc limit=15 resume archive=0 detail
   DL_ERR=
   case $url in https://*) ;; *) DL_ERR='only HTTPS downloads are allowed'; return 1 ;; esac
+  case $out in *.tgz) archive=1 limit=900 ;; esac
   while :; do
-    if [ "$n" -gt 1 ] && [ -s "$out" ]; then
-      dl_once "$url" "$out" resume
-    else
-      dl_once "$url" "$out"
+    resume=
+    if [ "$archive" = 1 ]; then
+      [ "$n" -gt 1 ] && [ -s "$out" ] && resume=1
+      rm -f "$out.headers"
+      if [ "$UPDATE_WORKER" = 1 ]; then
+        write_atomic "$UPDATE_TRANSFER" "$n $DL_TRIES $out"
+      fi
     fi
+    dl_once "$url" "$out" "$limit" "$resume"
     rc=$?
     [ "$rc" -eq 0 ] && return 0
-    DL_ERR=$(single_line "$(cat "$DL_ERR_FILE" 2> /dev/null)")
-    [ -n "$DL_ERR" ] || DL_ERR="curl exited with $rc"
-    # 33: the server cannot resume; 36: the range is not satisfiable.
-    case $rc in 33 | 36) rm -f "$out" ;; esac
+    detail=$(single_line "$(cat "$out.err" 2> /dev/null)")
+    detail=${detail#"curl: ($rc) "}
+    DL_ERR="curl $rc: ${detail:-download failed}"
+    # The server cannot resume or the range is no longer satisfiable.
+    case $rc in
+      33 | 36) rm -f "$out" ;;
+      22) if [ -n "$resume" ] && grep -q '^HTTP/[^ ]* 416' "$out.headers"; then rm -f "$out"; fi ;;
+    esac
     [ "$n" -lt "$DL_TRIES" ] || break
-    log_warn "update: download attempt $n/$DL_TRIES failed (curl $rc): $DL_ERR"
+    log_warn "update: download attempt $n/$DL_TRIES failed: $DL_ERR"
     n=$((n + 1))
     sleep 2
   done
-  # The caller reports and logs the final message, which carries DL_ERR.
   return 1
+}
+
+# Read on demand, without an extra HEAD request or a background sampling loop.
+# Redirects and proxy handshakes have their own headers. A resumed 206 carries
+# only the remaining Content-Length, so use the full size from Content-Range.
+download_json() {
+  local attempt tries file bytes total
+  if [ ! -s "$UPDATE_TRANSFER" ] || ! read -r attempt tries file < "$UPDATE_TRANSFER"; then
+    printf null
+    return
+  fi
+  bytes=$(stat -c %s "$file" 2> /dev/null) || bytes=0
+  total=$(awk '
+    /^HTTP\// { status=$2; size=""; next }
+    { sub(/\r$/, "") }
+    status == 200 && tolower($1) == "content-length:" { size=$2 }
+    status == 206 && tolower($1) == "content-range:" { split($NF, parts, "/"); size=parts[2] }
+    END { if (size ~ /^[0-9]+$/ && size > 0) printf "%.0f", size }
+  ' "$file.headers" 2> /dev/null)
+  printf '{"bytes":%s,"total":%s,"attempt":%s,"tries":%s}' \
+    "$(json_num "$bytes")" "$(json_num "$total")" "$(json_num "$attempt")" "$(json_num "$tries")"
 }
 
 write_update_cache() { # current latest error
@@ -129,14 +158,15 @@ update_progress() { # PHASE [VERSION]
 # What the WebUI polls: is the worker alive, what is it doing, and how did the
 # last run end.
 update_status_json() {
-  local phase='' ver='' since='' elapsed=null result=null running=false p
-  p=$(read_pidfile "$UPDATE_PID")
-  [ -n "$p" ] && pid_alive "$p" && pid_cmdline_has "$p" "__update-worker" && running=true
-  if [ -f "$UPDATE_STATE" ]; then
-    phase=$(sed -n 's/.*"phase":"\([a-z]*\)".*/\1/p' "$UPDATE_STATE" 2> /dev/null | head -n 1)
-    ver=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$UPDATE_STATE" 2> /dev/null | head -n 1)
-    since=$(sed -n 's/.*"since":\([0-9][0-9]*\).*/\1/p' "$UPDATE_STATE" 2> /dev/null | head -n 1)
+  local phase='' ver='' since='' elapsed=null result=null running=false transfer=null state
+  update_running && running=true
+  state=$(cat "$UPDATE_STATE" 2> /dev/null)
+  if [ -n "$state" ]; then
+    phase=$(printf '%s' "$state" | sed -n 's/.*"phase":"\([a-z]*\)".*/\1/p')
+    ver=$(printf '%s' "$state" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
+    since=$(printf '%s' "$state" | sed -n 's/.*"since":\([0-9][0-9]*\).*/\1/p')
   fi
+  if [ "$running" = true ] && [ "$phase" = download ]; then transfer=$(download_json); fi
   [ ! -s "$UPDATE_RESULT" ] || result=$(json_or_null "$(cat "$UPDATE_RESULT")")
   # A phase left behind by a worker that is gone means the update was cut off.
   if [ "$running" = false ] && [ -n "$phase" ]; then
@@ -147,8 +177,8 @@ update_status_json() {
   else
     since=null
   fi
-  printf '{"running":%s,"phase":"%s","version":%s,"since":%s,"elapsed":%s,"result":%s}\n' \
-    "$running" "$phase" "$(json_str "$ver")" "$since" "$elapsed" "$result"
+  printf '{"running":%s,"phase":"%s","version":%s,"since":%s,"elapsed":%s,"download":%s,"result":%s}\n' \
+    "$running" "$phase" "$(json_str "$ver")" "$since" "$elapsed" "$transfer" "$result"
 }
 
 # Starts `tsctl __update-worker TASK VERSION` outside this process and returns
@@ -156,15 +186,19 @@ update_status_json() {
 # download open.
 update_start_worker() { # TASK [VERSION]
   local task="$1" ver="${2:-}"
-  if update_running; then
+  # Reserve the status files before spawning. The worker inherits this lock
+  # across setsid, including the gap before it can publish its pid.
+  ensure_dirs || die "could not prepare the module data directory"
+  exec 7>> "$RUN_DIR/update.lock" || die "could not open update lock"
+  if ! flock -n 7 || update_running; then
     update_result 1 false "an update is already running"
     return 1
   fi
-  if [ -f "$UPDATE_PENDING" ]; then
+  if [ "$task" = apply ] && [ -f "$UPDATE_PENDING" ]; then
     update_result 1 false "restore the interrupted update with tsctl rollback first"
     return 1
   fi
-  rm -f "$UPDATE_STATE" "$UPDATE_RESULT" "$UPDATE_RESULT.tmp" "$UPDATE_RESULT.err" "$UPDATE_PID"
+  rm -f "$UPDATE_TRANSFER" "$UPDATE_STATE" "$UPDATE_RESULT" "$UPDATE_RESULT.tmp" "$UPDATE_RESULT.err" "$UPDATE_PID"
   # A process started from a WebUI or manager app inherits the app's cgroup and
   # would be frozen or killed together with the app.
   escape_cgroup
@@ -181,7 +215,7 @@ cmd_update_worker() { # TASK [VERSION]
   local task="$1" ver="${2:-}" out="$UPDATE_RESULT.tmp" err="$UPDATE_RESULT.err" ok=0
   ensure_dirs || exit 1
   echo $$ > "$UPDATE_PID"
-  trap 'rm -f "$UPDATE_PID"' EXIT
+  trap 'rm -f "$UPDATE_TRANSFER" "$UPDATE_PID"; flock -u 7; config_load; update_description' EXIT
   rm -f "$out" "$err" "$UPDATE_RESULT"
   UPDATE_SINCE=$(now)
   UPDATE_WORKER=1
@@ -193,7 +227,10 @@ cmd_update_worker() { # TASK [VERSION]
     *) echo "tsctl: unknown update task: $task" >&2; exit 2 ;;
   esac
   if ! is_json_object "$out"; then
-    update_result 1 false "$(single_line "$(cat "$err" 2> /dev/null)")" > "$out"
+    local detail
+    detail=$(single_line "$(cat "$err" 2> /dev/null)")
+    update_result 1 false "${detail:-worker exited without a result}" > "$out"
+    ok=0
   fi
   mv -f "$out" "$UPDATE_RESULT"
   if [ "$ok" = 1 ]; then
@@ -201,19 +238,20 @@ cmd_update_worker() { # TASK [VERSION]
   else
     update_progress failed "$ver"
   fi
-  log_info "update: worker $$ finished $task ${ver:-(latest)} with status $ok"
+  log_info "update: worker $$ finished $task ${ver:-(latest)} ok=$ok"
 }
 
-# Prints the latest version on the configured track.
+# Keep DL_ERR in the caller so metadata failures retain the curl diagnostic.
 latest_version() {
-  local f v
-  f=$(mktemp "$TMP_DIR/pkgs.XXXXXX") || return 1
+  local f v=''
+  LATEST_VERSION=
+  f=$(mktemp "$TMP_DIR/pkgs.XXXXXX") || { DL_ERR="cannot create release list file"; return 1; }
   if dl "$PKGS_BASE/$UPDATE_TRACK/?mode=json&os=linux" "$f"; then
     v=$(sed -n 's/.*"TarballsVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n 1)
   fi
-  rm -f "$f"
-  is_version "$v" || return 1
-  echo "$v"
+  rm -f "$f" "$f.err"
+  is_version "$v" || { DL_ERR=${DL_ERR:-invalid release list}; return 1; }
+  LATEST_VERSION=$v
 }
 
 update_check() {
@@ -222,8 +260,10 @@ update_check() {
   cur=$(ts_bin_version)
   if ! pick_downloader; then
     err="trusted system curl is unavailable; install the Release ZIP through your root manager"
-  elif ! latest=$(latest_version); then
-    err="could not fetch the release list over verified HTTPS"
+  elif latest_version; then
+    latest=$LATEST_VERSION
+  else
+    err="release list: $DL_ERR"
     DL_TLS=0
   fi
   write_update_cache "$cur" "$latest" "$err" || return 1
@@ -387,7 +427,8 @@ update_apply() ( # [VERSION] json
   is_version "$cur" || { update_result "$json" false "could not read the installed version"; return 1; }
   pick_downloader || { update_result "$json" false "trusted system curl is unavailable; use the Release ZIP"; return 1; }
   if [ -z "$want" ]; then
-    want=$(latest_version) || { update_result "$json" false "could not fetch the latest version over verified HTTPS"; return 1; }
+    latest_version || { update_result "$json" false "release list: $DL_ERR"; return 1; }
+    want=$LATEST_VERSION
   fi
   is_version "$want" || { update_result "$json" false "bad version: $want"; return 1; }
   if [ "$want" = "$cur" ]; then
@@ -403,15 +444,19 @@ update_apply() ( # [VERSION] json
   log_info "update: $cur -> $want ($arch) over verified HTTPS"
   [ "$json" = 1 ] || echo "downloading $name.tgz ..."
   update_progress download "$want"
-  if ! dl "$PKGS_BASE/$UPDATE_TRACK/$name.tgz" "$tgz" || ! dl "$PKGS_BASE/$UPDATE_TRACK/$name.tgz.sha256" "$tgz.sha256"; then
-    update_result "$json" false "download failed: ${DL_ERR:-unknown error}"
+  if ! dl "$PKGS_BASE/$UPDATE_TRACK/$name.tgz" "$tgz"; then
+    update_result "$json" false "download failed: $DL_ERR"
+    return 1
+  fi
+  update_progress checksum "$want"
+  if ! dl "$PKGS_BASE/$UPDATE_TRACK/$name.tgz.sha256" "$tgz.sha256"; then
+    update_result "$json" false "checksum download failed: $DL_ERR"
     return 1
   fi
   update_progress verify "$want"
   expect=$(awk '{ print $1; exit }' "$tgz.sha256")
   got=$(sha256sum "$tgz" | awk '{ print $1 }')
   if ! printf '%s' "$expect" | grep -Eq '^[0-9a-f]{64}$' || [ "$expect" != "$got" ]; then
-    log_err "update: checksum mismatch"
     update_result "$json" false "checksum mismatch"
     return 1
   fi
@@ -419,7 +464,7 @@ update_apply() ( # [VERSION] json
   src=$work/$name
   if ! tar -xzf "$tgz" -C "$work" "$name/tailscale" "$name/tailscaled" ||
     [ ! -f "$src/tailscale" ] || [ -L "$src/tailscale" ] || [ ! -f "$src/tailscaled" ] || [ -L "$src/tailscaled" ]; then
-    update_result "$json" false "archive does not contain both regular binary files"
+    update_result "$json" false "could not unpack both binaries; check free storage and the archive"
     return 1
   fi
   if ! chmod 0755 "$src/tailscale" "$src/tailscaled" ||
@@ -450,26 +495,29 @@ update_apply() ( # [VERSION] json
   fi
 
   update_progress install "$want"
+  local reason="could not install binaries"
   if install_binaries "$src"; then
     update_progress restart "$want"
     if start_and_check "$want" "$mode" && rm -f "$UPDATE_PENDING"; then
       discard_generated_backup "$previous"
       write_update_cache "$want" "$want" ""
       log_info "update: now on $want"
-      update_description
+      [ "$UPDATE_WORKER" = 1 ] || update_description
       update_result "$json" true "updated $cur -> $want"
       return
     fi
+    reason="health check failed ($(health_hint))"
   fi
 
-  log_err "update: $want did not become healthy ($(health_hint)), restoring $cur"
+  log_err "update: $want $reason, restoring $cur"
+  update_progress restore "$cur"
   if restore_backup "$backup" "$cur" "$mode" state; then
     if select_backup "$previous"; then discard_generated_backup "$backup"; fi
-    write_update_cache "$cur" "$want" "update to $want failed; restored and verified $cur"
-    update_result "$json" false "update to $want failed; restored and verified $cur"
+    write_update_cache "$cur" "$want" "update to $want failed: $reason; restored and verified $cur"
+    update_result "$json" false "update to $want failed: $reason; restored and verified $cur"
   else
     write_update_cache "$(ts_bin_version)" "$want" "update and recovery failed; run tsctl rollback"
-    update_result "$json" false "update and recovery failed; the backup is retained ($(health_hint)). Run tsctl rollback"
+    update_result "$json" false "update and recovery failed: $reason; the backup is retained ($(health_hint)). Run tsctl rollback"
   fi
 )
 
@@ -527,6 +575,6 @@ cmd_rollback() {
   if select_backup ""; then discard_generated_backup "$dir"; fi
   log_info "rollback: $cur -> $bk"
   rm -f "$UPDATE_CACHE"
-  update_description
+  [ "$UPDATE_WORKER" = 1 ] || update_description
   update_result "$json" true "restored and verified $bk"
 }
