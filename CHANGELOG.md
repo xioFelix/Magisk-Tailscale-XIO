@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## v1.106.5-r2 (2026-12-14)
+
+- Tailscale 1.106.5 ([release notes](https://tailscale.com/changelog))
 - Add redacted WebUI screenshots and quick update GIFs to the English and Simplified Chinese guides.
 - Try the official fallback after download failures. Support ordered HTTPS archive mirrors and a dedicated update proxy. Check archives against official SHA-256 digests before unpacking.
 - Test proxy connectivity before saving. Report connection, DNS, authentication, TLS and upstream errors without exposing proxy addresses in diagnostics.
