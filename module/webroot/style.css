@@ -1,5 +1,6 @@
 /* Tailscale XIO WebUI */
 :root {
+  --spring: cubic-bezier(.2, 1.55, .36, 1);
   --bg: #f4f5f9;
   --surface: #ffffff;
   --surface-2: #f0f1f6;
@@ -149,7 +150,6 @@ main { max-width: 640px; margin: 0 auto; padding: 12px 12px 4px; }
   border-radius: 10px; padding: 9px 14px; font-weight: 560; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
 }
-.btn:active { transform: translateY(1px); }
 .btn:disabled { opacity: .5; pointer-events: none; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .btn.ghost { background: transparent; }
@@ -179,7 +179,7 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 }
 .switch span::after {
   content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%;
-  background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .15s;
+  background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .42s var(--spring);
 }
 .switch input:checked + span { background: var(--accent); }
 .switch input:checked + span::after { transform: translateX(18px); }
@@ -272,18 +272,25 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
   border-top: 1px solid var(--border);
 }
 .tabbar button {
-  flex: 1; max-width: 160px; border: 0; background: none; cursor: pointer;
+  position: relative; flex: 1; min-width: 0; max-width: 160px; border: 0; background: none; cursor: pointer;
   display: flex; flex-direction: column; align-items: center; gap: 2px;
   padding: 6px 0; color: var(--muted); font-size: 11.5px; font-weight: 560;
 }
 .tabbar svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; padding: 2px 14px; box-sizing: content-box; border-radius: 99px; }
 .tabbar button.active { color: var(--accent); }
-.tabbar button.active svg { background: var(--accent-weak); }
+/* The highlight follows the same four equal, capped columns as the buttons. */
+.tabbar::before {
+  --column: min(160px, (100vw - 16px) / 4);
+  content: ""; position: absolute; top: 9px; left: 50%;
+  width: 54px; height: 26px; border-radius: 99px; background: var(--accent-weak);
+  transform: translateX(calc(-50% + (var(--selected, 0) - 1.5) * var(--column)));
+  transition: transform .44s cubic-bezier(.24,1.22,.34,1);
+}
 
 /* ---- Dialog, busy, snackbar ------------------------------------------------------- */
 .scrim {
   position: fixed; inset: 0; z-index: 50;
-  display: grid; place-items: center; padding: 20px;
+  display: grid; place-items: center; padding: 20px; grid-template-columns: minmax(0, 1fr); backdrop-filter: blur(6px);
   background: rgba(8, 10, 16, .45);
 }
 .dialog {
@@ -309,9 +316,72 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
   max-width: min(520px, calc(100% - 32px));
   padding: 10px 16px; border-radius: 12px;
   background: #23262f; color: #fff; font-size: 14px;
-  transition: opacity .2s, transform .2s;
+  transition: opacity .18s, transform .4s var(--spring);
 }
 #snackbar.show { opacity: 1; transform: translate(-50%, 0); }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse { 50% { opacity: .45; } }
+
+/* Update and recovery */
+body.blocked { overflow: hidden; }
+.dialog, .busy-box { max-height: 100%; overflow: auto; overflow-wrap: anywhere; }
+.failure { margin: 12px 0; background: var(--bad-weak); padding: 12px; border-radius: 12px; }
+.failure strong { color: var(--bad); }
+.diagnostic { font: 12.5px/1.6 var(--mono); overflow-wrap: anywhere; user-select: text; }
+#dialog-body .diagnostic { padding: 12px; border-radius: 10px; color: var(--bad); background: var(--bad-weak); }
+.busy-box.updating {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 10px;
+  width: min(360px, 100%); max-width: none; padding: 22px;
+  border: 1px solid var(--border); border-radius: 24px; text-align: left;
+  font-variant-numeric: tabular-nums; box-shadow: 0 18px 55px rgba(8,10,32,.2);
+  background: radial-gradient(ellipse at top left, var(--accent-weak), transparent 72%), var(--surface);
+}
+#transfer { display: contents; }
+#transfer > * { grid-column: 1 / -1; }
+.transfer-heading, .transfer-details { display: flex; align-items: center; gap: 8px; }
+.transfer-heading { font-size: 13px; font-weight: 620; color: var(--accent); }
+.transfer-heading svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.updating #busy-text { grid-area: 2 / 1; font-weight: 650; font-size: 18px; }
+#transfer #percent { grid-area: 2 / 2; font-size: 22px; color: var(--accent); letter-spacing: -.6px; }
+#progress { height: 9px; border-radius: 10px; overflow: hidden; background: var(--border); }
+#progress::before {
+  content: ""; display: block; height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), #8e78fb);
+  transform-origin: left; transform: scaleX(var(--fraction, 0)); transition: transform .65s cubic-bezier(.2,.7,.3,1);
+}
+#progress.unknown::before { width: 34%; transform: none; transition: none; animation: glide 1.5s ease-in-out infinite alternate; }
+.transfer-details { justify-content: space-between; font-size: 13px; flex-wrap: wrap; }
+.transfer-details:has(span:empty + span:empty) { display: none; }
+.transfer-note { padding-top: 12px; border-top: 1px solid var(--border); }
+.transfer-note, #transfer-elapsed { color: var(--muted); font-size: 12.5px; }
+.banner .grow, .status-row > div, .peer-name { min-width: 0; overflow-wrap: anywhere; }
+#snackbar { width: max-content; overflow-wrap: anywhere; }
+button:focus-visible, .switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 390px) {
+  #tab-logs .field-head { flex-wrap: wrap; }
+  .segmented button { padding: 7px 9px; }
+  .kv-row > span:first-child { max-width: 55%; overflow-wrap: anywhere; }
+  .busy-box.updating { padding: 18px; }
+}
+
+/* Animate persistent panels, so background refreshes never replay entry motion. */
+.tab { animation: enter .36s cubic-bezier(.2,.8,.28,1); }
+.tabbar button { transition: color .2s; }
+.tabbar svg { transition: transform .44s var(--spring); }
+.tabbar .active svg { transform: translateY(-2px) scale(1.08); }
+.btn, .icon-btn, .lchip, .segmented button { transition: transform .4s var(--spring), background-color .2s; }
+.btn:active, .icon-btn:active, .lchip:active, .segmented button:active, .tabbar button:active svg {
+  transform: scale(.94); transition-duration: 75ms; transition-timing-function: ease-out;
+}
+.scrim { animation: fade .18s ease-out; }
+.dialog, .busy-box { animation: settle .45s cubic-bezier(.18,1.38,.38,1); }
+@keyframes fade { from { opacity: 0; } }
+@keyframes enter { from { opacity: 0; transform: translateY(9px); } }
+@keyframes settle { from { opacity: 0; transform: translateY(14px) scale(.94); } }
+@keyframes glide { to { transform: translateX(195%); } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .tabbar .active svg, button:active { transform: none !important; }
+  #progress.unknown::before { width: 100%; background: repeating-linear-gradient(120deg,var(--accent) 0 6px,transparent 6px 12px); }
+}

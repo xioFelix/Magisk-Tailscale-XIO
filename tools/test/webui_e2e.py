@@ -9,6 +9,7 @@ Needs: playwright (python) with Chromium, busybox, bash.
 Copyright (c) 2026 xioFelix. Licensed under the BSD 3-Clause License.
 """
 import atexit
+import json
 import os
 import pathlib
 import shutil
@@ -41,6 +42,7 @@ subprocess.run(["bash", "-c", 'make_mocks() {' + body + '\n}\nmake_mocks "$1" 1.
                 "webui-test", str(moddir / "bin")], check=True)
 
 env = dict(os.environ, MOCK_DIR=str(mock), TSX_DATA_DIR=str(data), TSX_POLL_INTERVAL="1",
+           TSX_PKGS_BASE="https://127.0.0.1:1", TSX_DL_TRIES="1", NO_PROXY="127.0.0.1",
            LANG=os.environ.get("TEST_LANG", "zh_CN.UTF-8"))
 TSCTL_HERE = f"{BB} sh {moddir}/scripts/tsctl"
 calls = []
@@ -102,6 +104,31 @@ with sync_playwright() as pw:
         expect(title == "已连接", f"[{scheme}] overview shows connected ({title})")
         expect("100.64.0.1" in page.inner_text("#tab-overview"), f"[{scheme}] overview shows the IPv4")
         page.screenshot(path=str(OUT / f"overview-{scheme}.png"), full_page=True)
+
+        if scheme == "dark":
+            # A real worker, a closed local port, and no external traffic.
+            cache = data / "run" / "update.json"
+            cache.write_text(json.dumps({"latest": "1.200.0", "track": "stable", "tlsVerified": True}))
+            page.click("[data-action=refresh]")
+            page.click("[data-action=apply-update]")
+            page.click("#dialog-ok")
+            page.wait_for_selector("#dialog .diagnostic")
+            expect("curl 7" in page.inner_text("#dialog-body"), "worker failure includes curl error")
+            expect("DNS" in page.inner_text("#dialog-body"), "network error gets a localized hint")
+            page.wait_for_timeout(500)
+            page.screenshot(path=str(OUT / "failure-dark.png"))
+            page.click("#dialog-ok")
+            page.wait_for_selector("[data-which=tsctl].active")
+            page.wait_for_function("document.querySelector('#logbox').textContent.includes('curl 7')")
+            expect("download failed" in page.inner_text("#logbox"), "failure opens tsctl log")
+            page.reload()
+            page.wait_for_selector(".failure")
+            expect("curl 7" in page.inner_text(".failure"), "failure stays visible after reopening")
+            page.click("[data-action=check-update]")
+            page.wait_for_selector("#dialog .diagnostic")
+            expect("release list: curl 7" in page.inner_text("#dialog-body"), "check failure explains cause")
+            page.keyboard.press("Escape")
+            expect(not page.is_visible("#dialog"), "escape closes failure dialog")
 
         if scheme == "light":
             page.click("[data-nav=devices]")
@@ -183,12 +210,46 @@ with sync_playwright() as pw:
     page.click("[data-action=apply-update]")
     page.wait_for_selector("#dialog-ok")
     page.click("#dialog-ok")
+    page.wait_for_selector('#progress[aria-valuenow="50"]')
+    page.wait_for_timeout(710)
+    expect("20.0 MiB / 40.0 MiB" in page.inner_text("#transfer-size"), "preview: measured progress")
+    page.screenshot(path=str(OUT / "download.png"))
     page.wait_for_function("document.querySelector('#snackbar').textContent.includes('1.108.0')", timeout=60000)
     snack = page.inner_text("#snackbar")
     expect("1.108.0" in snack, f"preview: quick update reports success ({snack})")
     page.wait_for_function("document.querySelector('#busy').hidden")
     expect("1.108.0" in page.inner_text("#tab-overview"), "preview: overview shows the new version")
     page.screenshot(path=str(OUT / "preview-en.png"), full_page=True)
+    page.click("[data-action=rollback]")
+    page.click("#dialog-ok")
+    page.wait_for_function("document.querySelector('#snackbar').textContent.includes('1.106.4')")
+    expect(not page.is_visible("[data-action=rollback]"), "rollback works without a page reload")
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.evaluate("""() => {
+        window.pulses = [];
+        navigator.vibrate = p => window.pulses.push(p);
+        busy('start');
+        showProgress({phase:'download', version:'1.108.0', elapsed:8,
+                      download:{bytes:4096, total:null, attempt:2, tries:3}});
+    }""")
+    expect(page.get_attribute("#progress", "aria-valuenow") is None and
+           page.inner_text("#transfer-size") == "4.0 KiB", "unknown size has no fake percentage")
+    expect("Attempt 2 of 3" in page.inner_text("#transfer-title"), "retry count shown")
+    expect(page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "320px layout fits")
+    page.evaluate("busy()")
+    page.click("[data-nav=settings]")
+    expect(page.evaluate("pulses.length") == 1, "navigation requests one haptic pulse")
+    page.click("label.switch:has(#haptics)")
+    page.click("[data-nav=overview]")
+    expect(page.evaluate("pulses.length") == 1, "haptic feedback can be disabled")
+    page.click("[data-nav=settings]")
+    page.click("label.switch:has(#haptics)")
+    page.emulate_media(reduced_motion="reduce")
+    count = page.evaluate("pulses.length")
+    page.click("[data-nav=overview]")
+    expect(page.evaluate("pulses.length") == count and
+           page.evaluate("getComputedStyle(document.querySelector('#tab-overview')).animationName") == "none",
+           "reduced motion disables animations and haptics")
     expect(not errors, f"preview: no page errors {errors}")
     ctx.close()
     browser.close()

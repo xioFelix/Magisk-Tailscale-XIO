@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Show real download progress and retry counts in the WebUI, including resumed transfers. If the server omits the total, show bytes received without guessing a percentage.
+- Keep failure details visible with a shortcut to the `tsctl` log. Report release-list, checksum, installation and recovery failures separately.
+- Allow another update or rollback in the same session, including recovery from interrupted installation. Prevent overlapping workers from overwriting progress.
+- Add spring transitions, optional haptic feedback and reduced-motion support.
 - Quick update from the WebUI no longer fails halfway through. The update runs in a detached worker and the page polls `tsctl update status`, so a 40 MB download is no longer tied to the WebUI shell call, which the manager app could freeze or kill together with its own cgroup. The page shows the current phase and how long it has been running, and picks the update back up if it is reopened while one is in progress.
 - Retry and resume the Tailscale tarball download up to three times, and say what actually went wrong. A failed quick update used to leave only "download over verified HTTPS failed" in the UI and nothing at all in `tsctl.log`; it now reports the curl error and exit code, and logs it as an error.
 - Log `tsctl update check` results, and every failed update or rollback, so a failure is never silent in the log again.

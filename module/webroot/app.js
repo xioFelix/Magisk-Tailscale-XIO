@@ -44,18 +44,26 @@ const I18N = {
     login_waiting: '在浏览器完成登录后，这里会自动更新。',
     machine_auth_desc: '这台设备需要 tailnet 管理员在后台批准后才能连接。',
     health: '健康检查', proxies: '本地代理',
-    versions: '版本', module: '模块', tailscale: 'Tailscale', latest_control: '最新版本（控制面通知）',
+    versions: '版本', module: '模块', tailscale: 'Tailscale', latest_control: '控制面最新版本',
     latest_pkgs: '最新版本（{0}）', check_update: '检查更新', quick_update: '快速更新到 {0}',
     rollback_to: '回滚到 {0}', up_to_date: '已是最新版本', update_hint: '推荐通过 root 管理器更新模块。快更需要系统 curl 和可验证的 HTTPS 连接；开始在后台运行后可以离开本页。',
     update_confirm_title: '快速更新 Tailscale',
     update_confirm_body: '将下载官方 {0} 的静态二进制，校验 SHA-256 后替换并重启 tailscaled。新版本启动失败会自动回滚。',
-    updating: '正在下载并更新…',
     rollback_confirm: '恢复更新前的 Tailscale {0} 并重启 tailscaled？',
     phase_start: '准备中', phase_download: '正在下载', phase_verify: '正在校验 SHA-256',
     phase_unpack: '正在解压', phase_backup: '正在备份当前版本', phase_install: '正在替换二进制',
     phase_restart: '正在重启 tailscaled', phase_restore: '正在恢复备份',
-    update_elapsed: '{0} · {1} 秒', update_interrupted: '更新被中断，可重试；如果二进制已替换，请回滚',
-    update_timeout: '等待更新结果超时，请查看日志', update_not_started: '更新没有启动，请查看日志',
+    phase_checksum: '正在获取校验文件', attempt: '第 {0}/{1} 次尝试', elapsed: '已用 {0} 秒',
+    update_failed: '更新操作失败', check_failed: '检查更新失败', previous_failure: '上次更新操作失败',
+    update_background: '任务在后台运行，可以离开本页。', close: '关闭', haptics: '触感反馈',
+    haptics_help: '仅在支持振动的 WebUI 中生效。开启减少动态效果时暂停。',
+    err_network: '无法连接下载服务器，请检查网络和 DNS。', err_timeout: '连接超时，请换个网络后重试。',
+    err_tls: '无法建立可信的 HTTPS 连接，请检查设备时间和网络证书。',
+    err_http: '服务器拒绝了下载请求，请重新检查可用版本。', err_storage: '文件写入失败，请检查剩余存储空间。',
+    err_hash: '安装包的 SHA-256 校验失败，已停止安装。请重新下载。',
+    err_status: '暂时无法读取任务状态，后台任务可能仍在运行。',
+    update_interrupted: '更新被中断，可重试；如果二进制已替换，请回滚',
+    update_not_started: '更新没有启动，请查看日志',
     devices_search: '搜索设备名、IP、系统', this_device: '本机', online_count: '在线 {0} / 共 {1}',
     exit_node: '出口节点', exit_node_option: '可作出口', direct: '直连', relay: '中继 {0}', idle: '在线',
     offline: '离线', last_seen: '最后在线 {0}', no_devices: '还没有其他设备',
@@ -118,13 +126,21 @@ const I18N = {
     rollback_to: 'Roll back to {0}', up_to_date: 'Up to date', update_hint: 'Update the module through your root manager. Quick update needs system curl and verified HTTPS; it runs in the background, so you can leave this page.',
     update_confirm_title: 'Quick update Tailscale',
     update_confirm_body: 'Downloads the official {0} static binaries, verifies the SHA-256, swaps them and restarts tailscaled. A failed start rolls back automatically.',
-    updating: 'Downloading and updating…',
     rollback_confirm: 'Restore Tailscale {0} from before the update and restart tailscaled?',
     phase_start: 'Preparing', phase_download: 'Downloading', phase_verify: 'Verifying the SHA-256',
     phase_unpack: 'Unpacking', phase_backup: 'Backing up the current version', phase_install: 'Installing the binaries',
     phase_restart: 'Restarting tailscaled', phase_restore: 'Restoring the backup',
-    update_elapsed: '{0} · {1}s', update_interrupted: 'The update was interrupted; retry, or roll back if the binaries were already swapped',
-    update_timeout: 'Timed out waiting for the update; check the logs', update_not_started: 'The update did not start; check the logs',
+    phase_checksum: 'Fetching checksum', attempt: 'Attempt {0} of {1}', elapsed: '{0}s elapsed',
+    update_failed: 'Update operation failed', check_failed: 'Update check failed', previous_failure: 'Last update operation failed',
+    update_background: 'You can leave while this runs in the background.', close: 'Close', haptics: 'Haptic feedback',
+    haptics_help: 'Requires vibration support in your WebUI. Paused with reduced motion.',
+    err_network: 'Cannot connect to the download server. Check your connection and DNS.', err_timeout: 'Connection timed out. Try a different network.',
+    err_tls: 'Could not establish trusted HTTPS. Check the device clock and network certificates.',
+    err_http: 'The server rejected the download. Check for updates again.', err_storage: 'Could not write the file. Check free storage.',
+    err_hash: 'SHA-256 verification failed. Installation stopped. Download the package again.',
+    err_status: 'Cannot read the update status. The task may still be running.',
+    update_interrupted: 'The update was interrupted; retry, or roll back if the binaries were already swapped',
+    update_not_started: 'The update did not start; check the logs',
     devices_search: 'Search name, IP or OS', this_device: 'This device', online_count: '{0} online / {1} total',
     exit_node: 'Exit node', exit_node_option: 'Exit node option', direct: 'Direct', relay: 'Relay {0}', idle: 'Online',
     offline: 'Offline', last_seen: 'Last seen {0}', no_devices: 'No other devices yet',
@@ -259,6 +275,22 @@ function parseJSON(text) {
 
 /* --------------------------------------------------------------------- UI */
 
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+let haptics = true;
+try { haptics = localStorage.getItem('tsx.haptics') !== 'off'; } catch { /* storage optional */ }
+
+function vibrate(pattern = 8) {
+  if (!haptics || reducedMotion.matches || document.hidden) return;
+  try { navigator.vibrate?.(pattern); } catch { /* unsupported by this host */ }
+}
+
+function setOverlay(el, open) {
+  el.hidden = !open;
+  const blocked = !$('#busy').hidden || !$('#dialog').hidden;
+  document.querySelectorAll('header, #banners, main, nav').forEach((node) => { node.inert = blocked; });
+  document.body.classList.toggle('blocked', blocked);
+}
+
 let toastTimer;
 function toast(msg) {
   const el = $('#snackbar');
@@ -268,7 +300,7 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
 }
 
-function confirmDialog(title, bodyHtml, { okText = T('confirm'), danger = false } = {}) {
+function confirmDialog(title, bodyHtml, { okText = T('confirm'), cancelText = T('cancel'), danger = false } = {}) {
   return new Promise((resolve) => {
     const scrim = $('#dialog');
     $('#dialog-title').textContent = title;
@@ -277,22 +309,31 @@ function confirmDialog(title, bodyHtml, { okText = T('confirm'), danger = false 
     const cancel = $('#dialog-cancel');
     ok.textContent = okText;
     ok.className = `btn ${danger ? 'danger' : 'primary'}`;
-    cancel.textContent = T('cancel');
+    cancel.textContent = cancelText;
+    const previous = document.activeElement;
+    const escape = (e) => { if (e.key === 'Escape') close(false); };
     const close = (v) => {
-      scrim.hidden = true;
+      document.removeEventListener('keydown', escape);
+      setOverlay(scrim, false);
+      previous?.focus({ preventScroll: true });
       ok.onclick = cancel.onclick = scrim.onclick = null;
       resolve(v);
     };
     ok.onclick = () => close(true);
     cancel.onclick = () => close(false);
     scrim.onclick = (e) => { if (e.target === scrim) close(false); };
-    scrim.hidden = false;
+    document.addEventListener('keydown', escape);
+    setOverlay(scrim, true);
+    cancel.focus({ preventScroll: true });
   });
 }
 
 function busy(text) {
   $('#busy-text').textContent = text || '';
-  $('#busy').hidden = !text;
+  $('.busy-box').classList.remove('updating');
+  $('#transfer').hidden = true;
+  $('.spinner').hidden = false;
+  setOverlay($('#busy'), !!text);
 }
 
 async function copyText(text) {
@@ -412,7 +453,7 @@ function render() {
   }
   if (S.tab === 'devices') renderDevices();
   if (S.tab === 'settings' && !$('#tab-settings').dataset.rendered) renderSettings();
-  if (S.data?.daemon?.state === 'updating' && !pollingUpdate) resumeUpdate();
+  if (!S.error && S.data?.daemon?.state === 'updating' && !pollingUpdate && $('#dialog').hidden && $('#busy').hidden) runUpdate();
 }
 
 function renderHeader() {
@@ -532,14 +573,18 @@ function versionCard(d) {
   const m = d.module;
   const cv = d.status?.ClientVersion;
   // The cached check may predate a module update, so compare with what runs now.
-  const u = d.update ? { ...d.update, available: verGt(d.update.latest, m.tsVersion) } : null;
+  const u = d.update && d.update.track === d.config?.UPDATE_TRACK ? { ...d.update, available: verGt(d.update.latest, m.tsVersion) } : null;
   const rows = [
     kvRow(T('module'), m.version, { mono: true }),
     kvRow(T('tailscale'), m.tsVersion, { mono: true }),
   ];
   if (cv && !cv.RunningLatest && cv.LatestVersion) rows.push(kvRow(T('latest_control'), cv.LatestVersion, { mono: true }));
   if (u && u.latest) rows.push(kvRow(T('latest_pkgs', u.track), u.available ? u.latest : `${u.latest} · ${T('up_to_date')}`, { mono: true }));
-  if (u && u.error) rows.push(`<p class="small" style="color:var(--bad)">${esc(u.error)}</p>`);
+  const last = d.lastUpdate;
+  if (last?.ok === false && last.version === m.tsVersion) {
+    rows.push(`<div class="failure small"><strong>${esc(T('previous_failure'))}</strong>${failureDetails(last.message)}</div>`);
+  }
+  if (u?.error && u.error !== last?.message) rows.push(`<div class="failure small">${failureDetails(u.error)}</div>`);
   const buttons = [btn('check-update', T('check_update'))];
   if (u?.available && u.tlsVerified && !['disabled', 'migration-pending', 'recovery-required', 'updating'].includes(d.daemon.state)) {
     buttons.push(btn('apply-update', T('quick_update', u.latest), 'primary'));
@@ -650,6 +695,7 @@ function renderSettings() {
       ${field(T('no_logs'), sw('cfg-TS_NO_LOGS', c.TS_NO_LOGS === '1'), T('no_logs_help'))}
       ${field(T('verbose'), `<select class="input" id="sel-TS_VERBOSE" style="width:auto">${[0, 1, 2].map((v) => `<option ${String(v) === c.TS_VERBOSE ? 'selected' : ''}>${v}</option>`).join('')}</select>`)}
       ${field(T('track'), `<select class="input" id="sel-UPDATE_TRACK" style="width:auto">${['stable', 'unstable'].map((v) => `<option ${v === c.UPDATE_TRACK ? 'selected' : ''}>${v}</option>`).join('')}</select>`)}
+      ${field(T('haptics'), sw('haptics', haptics), T('haptics_help'))}
       ${field(T('desc_status'), sw('cfg-STATUS_IN_DESCRIPTION', c.STATUS_IN_DESCRIPTION === '1'))}
       ${field(T('keep_data'), sw('cfg-KEEP_DATA_ON_UNINSTALL', c.KEEP_DATA_ON_UNINSTALL === '1'), T('keep_data_help'))}
       ${field(T('mode'), `<span class="mono small">${esc(c.TS_TUN)}</span>`, T('mode_help'))}
@@ -681,6 +727,9 @@ function renderSettings() {
     </section>`;
 
   el.innerHTML = tsSection + modSection + acctSection + about;
+  el.querySelectorAll('.switch input').forEach((input) => {
+    input.setAttribute('aria-label', $('.field-label', input.closest('.field')).textContent);
+  });
 }
 
 /* ------------------------------------------------------------------ logs */
@@ -773,6 +822,7 @@ function paintLogs() {
 
 async function renderLogs() {
   const el = $('#tab-logs');
+  const source = S.logs;
   const tzNote = S.logs === 'tailscaled' ? `<p class="lognote">${esc(T('logs_tz'))}</p>` : '';
   el.innerHTML = `
     <section class="card">
@@ -791,7 +841,8 @@ async function renderLogs() {
       ${tzNote}
       <div class="btn-row">${btn('logs-clear', T('logs_clear'), 'ghost danger')}</div>
     </section>`;
-  const r = await run(`logs ${S.logs} 600`, { quiet: true });
+  const r = await run(`logs ${source} 600`, { quiet: true });
+  if (source !== S.logs) return;
   const text = (r.stdout || r.stderr || '').replace(/\s+$/, '');
   S.logLines = text ? text.split('\n') : [];
   paintLogs();
@@ -821,65 +872,115 @@ const setConfig = async (key, value) => {
  * longer than a WebUI shell call can be trusted to survive: the manager app may
  * be frozen or killed together with the child it spawned. So the work runs in a
  * detached worker (`--detach`) and this page only polls its progress. */
-const PHASE_LABEL = {
-  start: 'phase_start', download: 'phase_download', verify: 'phase_verify',
-  unpack: 'phase_unpack', backup: 'phase_backup', install: 'phase_install',
-  restart: 'phase_restart', restore: 'phase_restore',
-};
 let pollingUpdate = false;
 
-function phaseText(j) {
-  const label = T(PHASE_LABEL[j?.phase] || 'updating');
-  return typeof j?.elapsed === 'number' ? T('update_elapsed', label, j.elapsed) : label;
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / 1048576).toFixed(1)} MiB`;
 }
 
-async function updateStatus() {
-  const r = await run('update status --json', { timeout: 20000, quiet: true });
-  return parseJSON((r.stdout || '').trim().split('\n').pop());
-}
-
-/** Waits for the detached worker to finish and returns its JSON result. */
-async function awaitUpdate(startedAt) {
-  const deadline = Date.now() + 20 * 60 * 1000;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const j = await updateStatus();
-    if (j?.running) { busy(phaseText(j)); continue; }
-    if (j?.result) return j.result;
-    // The worker writes its first state file right after it is spawned; give it
-    // a moment before calling the start a failure.
-    if (Date.now() - startedAt < 15000) continue;
-    return { ok: false, message: T(j?.phase === 'interrupted' ? 'update_interrupted' : 'update_not_started') };
+function showProgress({ phase, elapsed, version, download }) {
+  const label = T(I18N.en[`phase_${phase}`] ? `phase_${phase}` : 'phase_start');
+  const title = $('#busy-text');
+  if (title.textContent !== label) title.textContent = label;
+  $('.spinner').hidden = true;
+  $('.busy-box').classList.add('updating');
+  $('#transfer').hidden = false;
+  const bar = $('#progress');
+  const known = download?.total > 0 && Number.isFinite(download.bytes) && download.bytes <= download.total;
+  bar.classList.toggle('unknown', !known);
+  if (known) {
+    const ratio = download.bytes / download.total;
+    const percent = Math.floor(100 * ratio);
+    bar.setAttribute('aria-valuenow', percent);
+    bar.style.setProperty('--fraction', ratio);
+    $('#percent').textContent = `${percent}%`;
+  } else {
+    bar.removeAttribute('aria-valuenow');
+    $('#percent').textContent = '';
   }
-  return { ok: false, message: T('update_timeout') };
+  const size = Number.isFinite(download?.bytes) ? formatBytes(download.bytes) + (known ? ` / ${formatBytes(download.total)}` : '') : '';
+  const retry = download?.attempt > 1 ? T('attempt', download.attempt, download.tries) : '';
+  $('#transfer-title').textContent = [`Tailscale ${version || ''}`, retry].filter(Boolean).join(' · ');
+  $('#transfer-size').textContent = size;
+  $('#transfer-elapsed').textContent = elapsed == null ? '' : T('elapsed', elapsed);
 }
 
-async function startUpdate(args, failText) {
-  if (pollingUpdate) return null;
-  pollingUpdate = true;
-  busy(T('updating'));
+function failureDetails(message) {
+  const code = /curl (\d+):/.exec(message)?.[1];
+  const hint = message === 'checksum mismatch' ? 'err_hash' : ({
+    6: 'err_network', 7: 'err_network', 22: 'err_http', 23: 'err_storage',
+    28: 'err_timeout', 35: 'err_tls', 60: 'err_tls', 77: 'err_tls',
+  })[code];
+  return `${hint ? `<p>${esc(T(hint))}</p>` : ''}<p class="diagnostic">${esc(message)}</p>`;
+}
+
+async function showFailure(title, message) {
+  vibrate([18, 45, 18]);
+  const logs = await confirmDialog(title, failureDetails(message), {
+    okText: T('view_logs'), cancelText: T('close'),
+  });
+  if (logs) {
+    S.logs = 'tsctl';
+    S.logFilter = 'all';
+    switchTab('logs');
+  }
+}
+
+function lastJson(r) {
+  return parseJSON(r.stdout.trim().split('\n').pop());
+}
+
+// A healthy worker can spend 15 minutes on each download attempt. Only
+// time out on missing or unreadable status, never on a live transfer.
+async function awaitUpdate() {
   const startedAt = Date.now();
-  const r = await run(args, { timeout: 20000, quiet: true });
-  const j = parseJSON((r.stdout || '').trim().split('\n').pop());
-  if (!j?.started) {
-    pollingUpdate = false;
-    busy();
-    toast(T('failed', j?.message || r.stderr || failText));
-    return null;
+  let misses = 0;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const r = await run('update status --json', { timeout: 10000, quiet: true });
+    const j = lastJson(r);
+    if (typeof j?.running !== 'boolean') {
+      if (++misses < 3) continue;
+      return { ok: false, message: [T('err_status'), r.stderr].filter(Boolean).join(' ') };
+    }
+    misses = 0;
+    if (j.running) {
+      showProgress(j);
+      continue;
+    }
+    if (j.result) return j.result;
+    if (j.phase === 'interrupted') return { ok: false, message: T('update_interrupted') };
+    if (Date.now() - startedAt >= 15000) return { ok: false, message: T('update_not_started') };
   }
-  return startedAt;
 }
 
-/* Picks up an update that was started before this page was opened. */
-async function resumeUpdate() {
+// With no command, attach to a worker started before the page opened.
+async function runUpdate(args, version) {
   if (pollingUpdate) return;
   pollingUpdate = true;
-  busy(T('updating'));
-  const res = await awaitUpdate(Date.now());
-  pollingUpdate = false;
-  busy();
-  toast(res?.ok ? `${T('done')}: ${res.message}` : T('failed', res?.message || T('update_interrupted')));
-  await refresh({ silent: true });
+  busy(T('phase_start'));
+  showProgress({ phase: 'start', version });
+  let result;
+  try {
+    if (args) {
+      const r = await run(args, { timeout: 20000, quiet: true });
+      const j = lastJson(r);
+      if (!j?.started) result = { ok: false, message: j?.message || r.stderr || T('update_not_started') };
+    }
+    if (!result) result = await awaitUpdate();
+    await refresh({ silent: true });
+  } finally {
+    busy();
+    pollingUpdate = false;
+  }
+  if (result.ok) {
+    vibrate(18);
+    toast(`${T('done')} · ${result.message}`);
+  } else {
+    await showFailure(T('update_failed'), result.message || T('update_interrupted'));
+  }
 }
 
 const actions = {
@@ -931,33 +1032,24 @@ const actions = {
   async 'check-update'() {
     busy(T('check_update'));
     const r = await run('update check --json', { timeout: 60000, quiet: true });
-    busy();
-    const j = parseJSON(r.stdout);
-    if (j?.error) toast(T('failed', j.error));
-    else if (j && !j.available) toast(T('up_to_date'));
+    const j = lastJson(r);
     await refresh({ silent: true });
+    busy();
+    if (j?.error || r.errno !== 0 || typeof j?.available !== 'boolean') {
+      await showFailure(T('check_failed'), j?.error || r.stderr || T('load_failed'));
+    } else if (!j.available) toast(T('up_to_date'));
   },
   async 'apply-update'() {
     const u = S.data?.update;
     if (!u?.tlsVerified || !u.latest || !verGt(u.latest, S.data.module.tsVersion)) return;
     const body = `<p>${esc(T('update_confirm_body', u.latest))}</p>`;
     if (!(await confirmDialog(T('update_confirm_title'), body))) return;
-    const startedAt = await startUpdate(`update apply ${q(u.latest)} --detach --json`, T('update_not_started'));
-    if (startedAt == null) return;
-    const res = await awaitUpdate(startedAt);
-    busy();
-    toast(res?.ok ? `${T('done')}: ${res.message}` : T('failed', res?.message || T('update_interrupted')));
-    await refresh({ silent: true });
+    await runUpdate(`update apply ${q(u.latest)} --detach --json`, u.latest);
   },
   async rollback() {
     const v = S.data?.module?.backupVersion;
     if (!v || !(await confirmDialog(T('rollback_to', v), `<p>${esc(T('rollback_confirm', v))}</p>`))) return;
-    const startedAt = await startUpdate('rollback --detach --json', T('update_not_started'));
-    if (startedAt == null) return;
-    const res = await awaitUpdate(startedAt);
-    busy();
-    toast(res?.ok ? res.message : T('failed', res?.message || T('update_interrupted')));
-    await refresh({ silent: true });
+    await runUpdate('rollback --detach --json', v);
   },
   async 'save-hostname'() {
     const inp = $('#hostname');
@@ -1005,6 +1097,13 @@ const PREF_SWITCHES = {
 async function onChange(e) {
   const t = e.target;
   if (!t.id) return;
+  if (t.id === 'haptics') {
+    haptics = t.checked;
+    try { localStorage.setItem('tsx.haptics', haptics ? 'on' : 'off'); } catch { /* session only */ }
+    vibrate();
+    return;
+  }
+  if (t.matches('select, [role=switch]')) vibrate();
   if (PREF_SWITCHES[t.id]) {
     t.disabled = true;
     const r = await setPref(PREF_SWITCHES[t.id], t.checked ? 'true' : 'false');
@@ -1026,7 +1125,12 @@ async function onChange(e) {
 
 function switchTab(tab) {
   S.tab = tab;
-  document.querySelectorAll('[data-nav]').forEach((b) => b.classList.toggle('active', b.dataset.nav === tab));
+  document.querySelectorAll('[data-nav]').forEach((b, index) => {
+    const selected = b.dataset.nav === tab;
+    if (selected) b.parentElement.style.setProperty('--selected', index);
+    b.classList.toggle('active', selected);
+    b.setAttribute('aria-selected', String(selected));
+  });
   document.querySelectorAll('.tab').forEach((s) => { s.hidden = s.dataset.tab !== tab; });
   window.scrollTo(0, 0);
   if (tab === 'settings') renderSettings();
@@ -1082,26 +1186,26 @@ const Mock = {
     if (arg === 'down') { s.status.BackendState = 'Stopped'; return ok(); }
     if (arg === 'up') { s.status.BackendState = 'Running'; return ok(); }
     if (arg.startsWith('logs')) return ok(`2026-12-06 12:00:00 [INFO] supervisor started (pid 4240, root magisk)\n2026-12-06 12:00:00 [INFO] starting: tailscaled --statedir=/data/adb/${MODID}/state ...\n2026-12-06 12:00:01 [INFO] state: running`);
-    if (arg.startsWith('update check')) { s.update = { current: '1.106.4', latest: '1.108.0', track: 'stable', available: true, checkedAt: s.daemon.now, downloader: 'curl', tlsVerified: true, error: '' }; return ok(JSON.stringify(s.update)); }
+    if (arg.startsWith('update check')) { s.update = { current: s.module.tsVersion, latest: '1.108.0', track: s.config.UPDATE_TRACK, available: verGt('1.108.0', s.module.tsVersion), checkedAt: s.daemon.now, downloader: 'curl', tlsVerified: true, error: '' }; return ok(JSON.stringify(s.update)); }
     if (arg.startsWith('update status')) {
       if (!this.pending) return ok('{"running":false,"phase":"","version":"","since":null,"elapsed":null,"result":null}');
-      this.pending.step += 1;
-      if (this.pending.step < 3) {
-        return ok(JSON.stringify({ running: true, phase: this.pending.step === 1 ? 'download' : 'restart', version: '1.108.0', since: s.daemon.now - this.pending.step, elapsed: this.pending.step, result: null }));
+      const { rollback, version } = this.pending;
+      const step = ++this.pending.step;
+      const phase = rollback ? 'restore' : step < 4 ? 'download' : 'restart';
+      if (step < (rollback ? 2 : 5)) {
+        const download = phase === 'download' ? { bytes: step * 10485760, total: 41943040, attempt: 1, tries: 3 } : null;
+        return ok(JSON.stringify({ running: true, phase, version, elapsed: step, download }));
       }
       this.pending = null;
-      s.module.backupVersion = s.module.tsVersion;
-      s.module.tsVersion = '1.108.0';
+      s.module.backupVersion = rollback ? '' : s.module.tsVersion;
+      s.module.tsVersion = version;
       s.update = null;
-      return ok(JSON.stringify({ running: false, phase: 'done', version: '1.108.0', since: null, elapsed: 3, result: { ok: true, message: 'updated 1.106.4 -> 1.108.0', version: '1.108.0' } }));
+      return ok(JSON.stringify({ running: false, phase: 'done', result: { ok: true, message: `Tailscale ${version}`, version } }));
     }
-    if (arg.startsWith('update apply')) {
-      if (arg.includes('--detach')) { this.pending = { step: 0 }; return ok('{"ok":true,"started":true,"message":"started apply 1.108.0"}'); }
-      s.module.backupVersion = s.module.tsVersion; s.module.tsVersion = '1.108.0'; s.update = null; return ok('{"ok":true,"message":"updated 1.106.4 -> 1.108.0","version":"1.108.0"}');
-    }
-    if (arg.startsWith('rollback')) {
-      if (arg.includes('--detach')) { this.pending = { step: 0 }; return ok('{"ok":true,"started":true,"message":"started rollback"}'); }
-      s.module.tsVersion = s.module.backupVersion; s.module.backupVersion = ''; return ok('{"ok":true,"message":"rolled back"}');
+    if (arg.startsWith('update apply') || arg.startsWith('rollback')) {
+      const rollback = arg.startsWith('rollback');
+      this.pending = { step: 0, rollback, version: rollback ? s.module.backupVersion : s.update.latest };
+      return ok('{"ok":true,"started":true}');
     }
     if (arg.startsWith('ts set')) {
       const m = arg.match(/--([a-z-]+)=([^']*)/);
@@ -1134,6 +1238,7 @@ function init() {
   document.documentElement.lang = LANG === 'zh' ? 'zh-CN' : 'en';
   document.querySelectorAll('[data-i18n]').forEach((n) => { n.textContent = T(n.dataset.i18n); });
   document.addEventListener('click', (e) => {
+    if (e.target.closest('button:enabled')) vibrate();
     const nav = e.target.closest('[data-nav]');
     if (nav) { switchTab(nav.dataset.nav); return; }
     const a = e.target.closest('[data-action]');

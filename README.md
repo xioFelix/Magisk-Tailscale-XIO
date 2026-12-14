@@ -109,7 +109,8 @@ MagicDNS names (`*.ts.net`) can only be routed by domain to this outbound when s
 
 - **Normal path**: CI build → GitHub Release → `update.json` → the root manager offers the update → install and reboot. CI verifies the TLS certificate and SHA-256 when it downloads the official tarball; this is the most reliable channel.
 - **Quick update**: needs Android's `/system/bin/curl` and a verifiable HTTPS connection. The module verifies the SHA-256 of the official tarball, saves the current binaries and state, then swaps versions. A node that was online must come back as `Running`. If the update is interrupted or recovery fails, run `tsctl rollback`. When the system curl is unavailable, install the Release ZIP through the root manager.
-  The WebUI starts the update in a detached worker and polls its progress, so a long download is not tied to the page and survives the manager app being frozen or killed. The download is retried and resumed, and a failure names the actual curl error in `tsctl.log`.
+  The WebUI runs quick updates in the background. Reopen the page to follow a running update. The progress bar shows bytes, elapsed time and retry count. When the server supplies a total, the percentage uses the full archive size even after a resume. Verification, backup and restart have separate phase labels.
+  If an operation fails, the dialog explains why and links to the `tsctl` log. The Versions card keeps the last worker failure visible. Haptic feedback requires a host with vibration support and can be turned off in Settings. Reduced motion disables both animation and haptics.
 - Versions are `v<Tailscale version>-r<module revision>`. `versionCode` uses `YYYYMMDDNN` so that it always increases.
 
 ## File locations
