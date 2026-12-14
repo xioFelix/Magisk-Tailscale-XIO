@@ -13,10 +13,12 @@
 # Copyright (c) 2026 xioFelix. Licensed under the BSD 3-Clause License.
 
 PKGS_BASE=https://pkgs.tailscale.com
+PKGS_ALT=https://dl.tailscale.com
 # The Linux harness serves local HTTPS fixtures. Android always uses the
 # official package endpoint, regardless of the calling app's environment.
-if ! is_android; then
-  PKGS_BASE=${TSX_PKGS_BASE:-$PKGS_BASE}
+if ! is_android && [ -n "$TSX_PKGS_BASE" ]; then
+  PKGS_BASE=$TSX_PKGS_BASE
+  PKGS_ALT=${TSX_PKGS_ALT:-}
 fi
 UPDATE_CACHE=$RUN_DIR/update.json
 DL_TRIES=${TSX_DL_TRIES:-3}
@@ -55,12 +57,16 @@ pick_downloader() {
 
 # One curl run. stderr goes to a file so that a failure can be explained in the
 # log and in the WebUI instead of a generic "download failed".
-dl_once() { # URL OUT TIMEOUT [RESUME]
-  local url="$1" out="$2" limit="$3" resume="$4"
+dl_once() { # URL OUT TIMEOUT [RESUME] [PROBE]
+  local url="$1" out="$2" limit="$3" resume="$4" probe="$5"
   set -- "$DL_TOOL" -q --proto '=https' --proto-redir '=https' --tlsv1.2 \
     -fsSL --connect-timeout 15 --max-time "$limit" -o "$out"
+  if [ "$probe" = 1 ]; then
+    set -- "$@" --write-out '%{http_code} %{http_connect} %{time_total}'
+  fi
+  [ -z "$UPDATE_PROXY" ] || set -- "$@" --proxy "$UPDATE_PROXY" --noproxy ""
   [ -z "$resume" ] || set -- "$@" -C -
-  case $out in *.tgz) set -- "$@" -D "$out.headers" ;; esac
+  case $out in *.tgz) set -- "$@" --speed-limit 1024 --speed-time 25 -D "$out.headers" ;; esac
   if is_android; then
     # Keep the platform CA store and ignore user curlrc, proxy and CA settings.
     set -- env -i PATH=/system/bin "$@"
@@ -70,8 +76,9 @@ dl_once() { # URL OUT TIMEOUT [RESUME]
 
 # Restrict resumption to the archive. Metadata requests must fit within the
 # WebUI bridge timeout (three 15-second attempts and two short waits).
-dl() { # URL OUT
+dl() { # URL OUT SOURCE TRIES [HAS_NEXT]
   local url="$1" out="$2" n=1 rc limit=15 resume archive=0 detail
+  local source="$3" tries="$4" next="$5" http
   DL_ERR=
   case $url in https://*) ;; *) DL_ERR='only HTTPS downloads are allowed'; return 1 ;; esac
   case $out in *.tgz) archive=1 limit=900 ;; esac
@@ -81,7 +88,7 @@ dl() { # URL OUT
       [ "$n" -gt 1 ] && [ -s "$out" ] && resume=1
       rm -f "$out.headers"
       if [ "$UPDATE_WORKER" = 1 ]; then
-        write_atomic "$UPDATE_TRANSFER" "$n $DL_TRIES $out"
+        write_atomic "$UPDATE_TRANSFER" "$n $tries $source $out"
       fi
     fi
     dl_once "$url" "$out" "$limit" "$resume"
@@ -89,26 +96,83 @@ dl() { # URL OUT
     [ "$rc" -eq 0 ] && return 0
     detail=$(single_line "$(cat "$out.err" 2> /dev/null)")
     detail=${detail#"curl: ($rc) "}
+    # User-defined endpoints may contain private hostnames or paths.
+    if [ -n "$UPDATE_PROXY" ] || [ "${source#mirror}" != "$source" ]; then
+      http=$(printf '%s' "$detail" | sed -n 's/.*returned error: \([0-9][0-9][0-9]\).*/ HTTP \1/p')
+      detail="$source${http}${UPDATE_PROXY:+ via proxy}"
+    fi
     DL_ERR="curl $rc: ${detail:-download failed}"
     # The server cannot resume or the range is no longer satisfiable.
     case $rc in
       33 | 36) rm -f "$out" ;;
       22) if [ -n "$resume" ] && grep -q '^HTTP/[^ ]* 416' "$out.headers"; then rm -f "$out"; fi ;;
     esac
-    [ "$n" -lt "$DL_TRIES" ] || break
-    log_warn "update: download attempt $n/$DL_TRIES failed: $DL_ERR"
+    # Move straight to the next source on connection failure. Give a
+    # partially transferred archive one chance to resume on this host.
+    if [ -n "$next" ] && { [ ! -s "$out" ] || [ "$n" -ge 2 ]; }; then break; fi
+    [ "$n" -lt "$tries" ] || break
+    log_warn "update: $source attempt $n/$tries failed: $DL_ERR"
     n=$((n + 1))
     sleep 2
   done
   return 1
 }
 
+# Only these two hosts may provide the release list and trust digest. The
+# primary gets one attempt before failover; keep checks within the bridge budget.
+official_dl() { # RELATIVE_PATH OUT
+  local path="$1" out="$2"
+  if [ -z "$PKGS_ALT" ] || [ "$DL_TRIES" -le 1 ]; then
+    dl "$PKGS_BASE/$path" "$out" primary "$DL_TRIES"
+    return
+  fi
+  dl "$PKGS_BASE/$path" "$out" primary 1 && return 0
+  log_warn "update: primary metadata request failed ($DL_ERR), trying alternate"
+  dl "$PKGS_ALT/$path" "$out" alternate "$((DL_TRIES - 1))"
+}
+
+# Each mirror gets a fresh file. Never append bytes from a different source,
+# and never take a digest from a configurable mirror.
+fetch_archive() { # NAME OUT VERSION EXPECTED_SHA256
+  local name="$1" out="$2" ver="$3" expect="$4" got
+  local root="$PKGS_BASE" rest="$UPDATE_MIRRORS" source=primary index=0
+  while :; do
+    rm -f "$out" "$out.headers" || { DL_ERR="cannot clear partial archive"; return 1; }
+    [ "$UPDATE_WORKER" != 1 ] || rm -f "$UPDATE_TRANSFER"
+    update_progress download "$ver"
+    if dl "$root/$UPDATE_TRACK/$name.tgz" "$out" "$source" "$DL_TRIES" "$rest"; then
+      update_progress verify "$ver"
+      got=$(sha256sum "$out" | awk '{ print $1 }')
+      if [ "$expect" = "$got" ]; then
+        log_info "update: verified archive from $source"
+        return 0
+      fi
+      DL_ERR="checksum mismatch"
+    else
+      DL_ERR="download failed: $DL_ERR"
+    fi
+    [ -n "$rest" ] || return 1
+    root=${rest%%,*}
+    if [ "$root" = "$rest" ]; then rest=; else rest=${rest#*,}; fi
+    root=${root%/}
+    index=$((index + 1))
+    log_warn "update: $source failed ($DL_ERR), trying fallback $index"
+    source=mirror$index
+    if [ "$root" = https://dl.tailscale.com ]; then
+      # Local fixture mode must never contact a live package server.
+      [ -n "$PKGS_ALT" ] || return 1
+      root=$PKGS_ALT
+      source=alternate
+    fi
+  done
+}
+
 # Read on demand, without an extra HEAD request or a background sampling loop.
 # Redirects and proxy handshakes have their own headers. A resumed 206 carries
 # only the remaining Content-Length, so use the full size from Content-Range.
 download_json() {
-  local attempt tries file bytes total
-  if [ ! -s "$UPDATE_TRANSFER" ] || ! read -r attempt tries file < "$UPDATE_TRANSFER"; then
+  local attempt tries source file bytes total
+  if [ ! -s "$UPDATE_TRANSFER" ] || ! read -r attempt tries source file < "$UPDATE_TRANSFER"; then
     printf null
     return
   fi
@@ -120,8 +184,8 @@ download_json() {
     status == 206 && tolower($1) == "content-range:" { split($NF, parts, "/"); size=parts[2] }
     END { if (size ~ /^[0-9]+$/ && size > 0) printf "%.0f", size }
   ' "$file.headers" 2> /dev/null)
-  printf '{"bytes":%s,"total":%s,"attempt":%s,"tries":%s}' \
-    "$(json_num "$bytes")" "$(json_num "$total")" "$(json_num "$attempt")" "$(json_num "$tries")"
+  printf '{"bytes":%s,"total":%s,"attempt":%s,"tries":%s,"source":%s}' \
+    "$(json_num "$bytes")" "$(json_num "$total")" "$(json_num "$attempt")" "$(json_num "$tries")" "$(json_str "$source")"
 }
 
 write_update_cache() { # current latest error
@@ -241,18 +305,76 @@ cmd_update_worker() { # TASK [VERSION]
   log_info "update: worker $$ finished $task ${ver:-(latest)} ok=$ok"
 }
 
+release_version() {
+  sed -n 's/.*"TarballsVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$1" | head -n 1
+}
+
 # Keep DL_ERR in the caller so metadata failures retain the curl diagnostic.
 latest_version() {
   local f v=''
   LATEST_VERSION=
   f=$(mktemp "$TMP_DIR/pkgs.XXXXXX") || { DL_ERR="cannot create release list file"; return 1; }
-  if dl "$PKGS_BASE/$UPDATE_TRACK/?mode=json&os=linux" "$f"; then
-    v=$(sed -n 's/.*"TarballsVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n 1)
+  if official_dl "$UPDATE_TRACK/?mode=json&os=linux" "$f"; then
+    v=$(release_version "$f")
   fi
   rm -f "$f" "$f.err"
   is_version "$v" || { DL_ERR=${DL_ERR:-invalid release list}; return 1; }
   LATEST_VERSION=$v
 }
+
+# Exercise exactly the path used by update check. Only fixed official URLs
+# are contacted. No config/cache writes and no endpoint or raw stderr in JSON.
+proxy_probe() (
+  local proxy="$1" file stats rc http connect seconds ms reason host source=primary version
+  config_load
+  [ -n "$proxy" ] || proxy=$UPDATE_PROXY
+  if ! valid_update_endpoint "$proxy" proxy; then
+    echo '{"ok":false,"reason":"invalid"}'
+    return 1
+  fi
+  UPDATE_PROXY=$proxy
+  pick_downloader || { echo '{"ok":false,"reason":"unavailable"}'; return 1; }
+  file=$(mktemp "$TMP_DIR/check.XXXXXX") || { echo '{"ok":false,"reason":"storage"}'; return 1; }
+  trap 'rm -f "$file" "$file.err"' EXIT
+  for host in "$PKGS_BASE" "$PKGS_ALT"; do
+    [ -n "$host" ] || break
+    [ "$host" = "$PKGS_BASE" ] || source=alternate
+    stats=$(dl_once "$host/$UPDATE_TRACK/?mode=json&os=linux" "$file" 10 "" 1)
+    rc=$?
+    read -r http connect seconds <<EOF
+$stats
+EOF
+    case $http in 000 | '') http=0 ;; esac
+    case $connect in 000 | '') connect=0 ;; esac
+    ms=$(awk -v t="$seconds" 'BEGIN {printf "%.0f", 1000*t}')
+    case $connect:$rc in
+      407:*) reason=auth; break ;;
+      403:*) reason=denied; break ;;
+      [45]??:*) reason=tunnel ;;
+      *:0)
+        version=$(release_version "$file")
+        if is_version "$version"; then
+          printf '{"ok":true,"source":"%s","ms":%s,"http":%s,"version":%s}\n' \
+            "$source" "$ms" "$http" "$(json_str "$version")"
+          return 0
+        fi
+        reason=response ;;
+      *:1 | *:4) reason=unsupported; break ;;
+      *:5) reason=proxy_dns; break ;;
+      *:6) reason=target_dns ;;
+      *:7) reason=connect; break ;;
+      *:22) reason=http ;;
+      *:23) reason=storage; break ;;
+      *:28) reason=timeout ;;
+      *:35 | *:51 | *:60 | *:77) reason=tls ;;
+      *:97) reason=socks ;;
+      *) reason=transport ;;
+    esac
+  done
+  printf '{"ok":false,"reason":"%s","source":"%s","ms":%s,"curl":%s,"http":%s,"connect":%s}\n' \
+    "$reason" "$source" "$ms" "$rc" "$http" "$connect"
+  return 1
+)
 
 update_check() {
   local json="$1" cur latest err=''
@@ -415,7 +537,7 @@ restore_backup() { # backup version mode restore_state
 }
 
 update_apply() ( # [VERSION] json
-  local want="$1" json="$2" arch cur work name tgz expect got src mode backup previous
+  local want="$1" json="$2" arch cur work name tgz expect src mode backup previous
   [ ! -f "$UPDATE_PENDING" ] || { update_result "$json" false "restore the interrupted update with tsctl rollback first"; return 1; }
   if migration_pending || module_inactive; then
     update_result "$json" false "enable XIO and finish the staged migration before updating"
@@ -443,21 +565,18 @@ update_apply() ( # [VERSION] json
   tgz=$work/$name.tgz
   log_info "update: $cur -> $want ($arch) over verified HTTPS"
   [ "$json" = 1 ] || echo "downloading $name.tgz ..."
-  update_progress download "$want"
-  if ! dl "$PKGS_BASE/$UPDATE_TRACK/$name.tgz" "$tgz"; then
-    update_result "$json" false "download failed: $DL_ERR"
-    return 1
-  fi
   update_progress checksum "$want"
-  if ! dl "$PKGS_BASE/$UPDATE_TRACK/$name.tgz.sha256" "$tgz.sha256"; then
+  if ! official_dl "$UPDATE_TRACK/$name.tgz.sha256" "$tgz.sha256"; then
     update_result "$json" false "checksum download failed: $DL_ERR"
     return 1
   fi
-  update_progress verify "$want"
   expect=$(awk '{ print $1; exit }' "$tgz.sha256")
-  got=$(sha256sum "$tgz" | awk '{ print $1 }')
-  if ! printf '%s' "$expect" | grep -Eq '^[0-9a-f]{64}$' || [ "$expect" != "$got" ]; then
-    update_result "$json" false "checksum mismatch"
+  if ! printf '%s' "$expect" | grep -Eq '^[0-9a-f]{64}$'; then
+    update_result "$json" false "invalid official checksum"
+    return 1
+  fi
+  if ! fetch_archive "$name" "$tgz" "$want" "$expect"; then
+    update_result "$json" false "$DL_ERR"
     return 1
   fi
   update_progress unpack "$want"
@@ -533,6 +652,7 @@ cmd_update() {
   done
   case $sub in
     check) update_check $json ;;
+    test-proxy) proxy_probe "$ver" ;;
     apply)
       if [ "$detach" = 1 ]; then
         update_start_worker apply "$ver"
@@ -540,7 +660,7 @@ cmd_update() {
         with_operation_lock update_apply "$ver" "$json"
       fi ;;
     status) update_status_json ;;
-    *) echo "usage: tsctl update check|apply|status [VERSION] [--json] [--detach]" >&2; return 2 ;;
+    *) echo "usage: tsctl update check|apply|status|test-proxy [VERSION|PROXY] [--json] [--detach]" >&2; return 2 ;;
   esac
 }
 

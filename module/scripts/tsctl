@@ -94,6 +94,7 @@ Module
   config list|get K|set K V [K V...]|json|path
   logs [tailscaled|tsctl|login] [lines]   |   logs clear
   update check [--json] | update apply [VERSION] [--json] [--detach]
+  update test-proxy [URL]  test an update proxy without saving it (JSON)
   update status [--json]  progress of the detached quick update
   rollback [--json] [--detach]
                         restore the tailscale binaries saved before an update
@@ -578,8 +579,8 @@ cmd_config() {
       eval "echo \"\$$1\"" ;;
     set)
       [ $# -ge 2 ] || die "usage: tsctl config set KEY VALUE [KEY VALUE ...]"
+      config_set "$@" || exit 2
       while [ $# -ge 2 ]; do
-        config_set "$1" "$2" || exit 2
         log_info "config: $1 set"
         restart_needed_key "$1" && needs_restart=1
         shift 2
@@ -671,7 +672,8 @@ cmd_doctor() {
   echo "state file  $([ -s "$STATE_FILE" ] && echo present || echo missing)"
   echo "socket      $([ -S "$SOCKET" ] && echo present || echo missing) ($SOCKET)"
   echo "config:"
-  cmd_config list | sed 's/^/  /'
+  cmd_config list | sed -e 's/^UPDATE_PROXY=..*/UPDATE_PROXY=[redacted]/' \
+    -e 's/^UPDATE_MIRRORS=..*/UPDATE_MIRRORS=[redacted]/' -e 's/^TS_EXTRA_ARGS=..*/TS_EXTRA_ARGS=[redacted]/' -e 's/^/  /'
   if [ -n "$tp" ]; then
     echo "backend     $(backend_state)"
     echo "netcheck:"

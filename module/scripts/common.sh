@@ -188,7 +188,7 @@ log_err() { _log ERROR "$@"; }
 # settings.conf is parsed, not sourced: a typo in it must never break boot, and
 # only whitelisted keys with validated values are accepted.
 
-CONFIG_KEYS="TS_TUN TS_PORT TS_SOCKS5 TS_SOCKS5_ADDR TS_HTTP_PROXY TS_HTTP_PROXY_ADDR TS_NO_LOGS TS_VERBOSE TS_EXTRA_ARGS UPDATE_TRACK STATUS_IN_DESCRIPTION KEEP_DATA_ON_UNINSTALL LOG_MAX_KB"
+CONFIG_KEYS="TS_TUN TS_PORT TS_SOCKS5 TS_SOCKS5_ADDR TS_HTTP_PROXY TS_HTTP_PROXY_ADDR TS_NO_LOGS TS_VERBOSE TS_EXTRA_ARGS UPDATE_TRACK UPDATE_MIRRORS UPDATE_PROXY STATUS_IN_DESCRIPTION KEEP_DATA_ON_UNINSTALL LOG_MAX_KB"
 
 config_defaults() {
   TS_TUN=userspace-networking
@@ -201,6 +201,8 @@ config_defaults() {
   TS_VERBOSE=0
   TS_EXTRA_ARGS=
   UPDATE_TRACK=stable
+  UPDATE_MIRRORS=https://dl.tailscale.com
+  UPDATE_PROXY=
   STATUS_IN_DESCRIPTION=1
   KEEP_DATA_ON_UNINSTALL=1
   LOG_MAX_KB=1024
@@ -220,6 +222,46 @@ valid_listen_addr() {
   printf '%s' "$host" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 }
 
+# No credentials, queries, fragments or shell metacharacters. Mirrors are
+# HTTPS roots. Proxies are bare endpoints with an explicit port.
+valid_update_endpoint() {
+  local url="$1" mode="$2" authority host port
+  [ "${#url}" -le 256 ] || return 1
+  case $url in *[!a-zA-Z0-9.:/_-]*) return 1 ;; esac
+  case $mode:$url in
+    mirror:https://*) ;;
+    proxy:http://* | proxy:https://* | proxy:socks5://* | proxy:socks5h://*) ;;
+    *) return 1 ;;
+  esac
+  authority=${url#*://}
+  if [ "$mode" = proxy ]; then
+    case $authority in */* | *: | *:*:*) return 1 ;; *:*) ;; *) return 1 ;; esac
+  else
+    case /$authority/ in */../* | */./* | *///*) return 1 ;; esac
+    authority=${authority%%/*}
+  fi
+  host=${authority%%:*}
+  case $host in '' | [.-]* | *[.-] | *..* | *[!a-zA-Z0-9.-]*) return 1 ;; esac
+  if [ "$authority" != "$host" ]; then
+    port=${authority#*:}
+    is_uint "$port" && [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+  fi
+  return 0
+}
+
+valid_mirrors() {
+  local rest="$1" item count=0
+  case $rest in '') return 0 ;; ,* | *, | *,,*) return 1 ;; esac
+  while [ -n "$rest" ]; do
+    item=${rest%%,*}
+    count=$((count + 1))
+    [ "$count" -le 3 ] && valid_update_endpoint "$item" mirror || return 1
+    [ "$rest" != "$item" ] || break
+    rest=${rest#*,}
+  done
+  return 0
+}
+
 config_valid() {
   local k="$1" v="$2"
   case $k in
@@ -233,6 +275,8 @@ config_valid() {
     TS_SOCKS5_ADDR | TS_HTTP_PROXY_ADDR) valid_listen_addr "$v" ;;
     TS_VERBOSE) case $v in [0-9]) return 0 ;; *) return 1 ;; esac ;;
     TS_EXTRA_ARGS) [ -z "$v" ] || printf '%s' "$v" | grep -Eq '^[A-Za-z0-9 =._:/,@+-]+$' ;;
+    UPDATE_MIRRORS) valid_mirrors "$v" ;;
+    UPDATE_PROXY) [ -z "$v" ] || valid_update_endpoint "$v" proxy ;;
     UPDATE_TRACK) case $v in stable | unstable) return 0 ;; *) return 1 ;; esac ;;
     LOG_MAX_KB) is_uint "$v" && [ "$v" -ge 64 ] && [ "$v" -le 102400 ] ;;
     *) return 1 ;;
@@ -267,20 +311,34 @@ config_load() { # [ONLY_KEY] resets defaults, then reads matching settings
   done < "$CONF_FILE"
 }
 
-# config_set KEY VALUE - validates, then rewrites the key in place (or appends).
-config_set() {
-  local key="$1" val="$2" tmp
+# Stage every pair together. A bad proxy must not commit half of a network
+# settings form or overwrite a concurrent switch change.
+config_set() (
+  local stage
+  [ $(( $# % 2 )) = 0 ] || { echo "expected key/value pairs" >&2; return 2; }
+  exec 5>> "$CONF_DIR/settings.lock" || return 1
+  flock 5 || return 1
+  stage=$(mktemp "$CONF_DIR/settings.XXXXXX") || return 1
+  trap 'rm -f "$stage" "$stage.tmp.$$"' EXIT
+  [ ! -f "$CONF_FILE" ] || cat "$CONF_FILE" > "$stage" || return 1
+  while [ $# -ge 2 ]; do
+    config_stage "$1" "$2" "$stage" || return 2
+    shift 2
+  done
+  chmod 0600 "$stage" && mv -f "$stage" "$CONF_FILE"
+)
+
+config_stage() {
+  local key="$1" val="$2" stage="$3" tmp
   is_config_key "$key" || { echo "unknown setting: $key" >&2; return 2; }
-  config_valid "$key" "$val" || { echo "invalid value for $key: $val" >&2; return 2; }
-  [ -d "$CONF_DIR" ] || mkdir -p "$CONF_DIR"
-  [ -f "$CONF_FILE" ] || : > "$CONF_FILE"
-  tmp=$CONF_FILE.tmp.$$
+  config_valid "$key" "$val" || { echo "invalid value for $key" >&2; return 2; }
+  tmp=$stage.tmp.$$
   awk -v k="$key" -v v="$val" '
     BEGIN { line = k "=\"" v "\""; done = 0 }
     index($0, k "=") == 1 { if (!done) { print line; done = 1 } next }
     { print }
     END { if (!done) print line }
-  ' "$CONF_FILE" > "$tmp" && mv -f "$tmp" "$CONF_FILE"
+  ' "$stage" > "$tmp" && mv -f "$tmp" "$stage"
 }
 
 # Prints the effective configuration as a JSON object. Values are validated

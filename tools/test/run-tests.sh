@@ -298,7 +298,7 @@ if [ "$(id -u)" = 0 ]; then
 else
   echo "  (not root: UTS namespace hostname check skipped; run with sudo for full coverage)"
 fi
-check "sanitize_hostname matches the old module" test "$("$BB" sh -c ". '$MODDIR/scripts/common.sh'; sanitize_hostname 'OnePlus-PLK110 Pro_5G (CN)'")" = "oneplus-plk110-pro-5g-cn"
+check "sanitize_hostname matches the old module" test "$("$BB" sh -c ". '$MODDIR/scripts/common.sh'; sanitize_hostname 'Example-Phone Pro_5G (CN)'")" = "example-phone-pro-5g-cn"
 check "start is idempotent" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' start | grep -q running"
 out=$(flock "$DATA/operation.lock" "$BB" sh "$MODDIR/scripts/tsctl" restart 2>&1)
 check "restart is refused under the operation lock" grep -q 'another daemon or update operation' <<< "$out"
@@ -398,6 +398,7 @@ import pathlib
 import ssl
 import sys
 import time
+import threading
 
 directory = pathlib.Path(sys.argv[1])
 
@@ -424,6 +425,27 @@ server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(directory / "cert.pem", directory / "key.pem")
 server.socket = context.wrap_socket(server.socket, server_side=True)
+
+
+# A local CONNECT fixture terminates TLS itself and serves the same static
+# release list. It never opens an outbound connection.
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def do_CONNECT(self):
+        if (directory / "auth").exists():
+            self.send_error(407)
+            return
+        if self.path != f"127.0.0.1:{server.server_port}":
+            self.send_error(403)
+            return
+        self.send_response(200)
+        self.end_headers()
+        with context.wrap_socket(self.connection, server_side=True) as tls:
+            handler(tls, self.client_address, self.server)
+
+
+proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+threading.Thread(target=proxy.serve_forever, daemon=True).start()
+(directory / "proxy").write_text(str(proxy.server_port))
 (directory / "port").write_text(str(server.server_port) + "\n")
 server.serve_forever()
 PY
@@ -440,6 +462,62 @@ export CURL_CA_BUNDLE=$PK/cert.pem
 out=$(tsctl update check --json)
 check "update check finds 1.200.0" test "$(jq_get "str(d['available']) + d['latest']" <<< "$out")" = "True1.200.0"
 check "trusted TLS download is confirmed" test "$(jq_get "d['tlsVerified']" <<< "$out")" = True
+echo "== official metadata, fallback archives and explicit proxy"
+proxy_url="http://127.0.0.1:$(cat "$PK/proxy")"
+before=$(cat "$DATA/run/update.json")
+out=$(tsctl update test-proxy "$proxy_url" --json)
+check "proxy check fetches a verified release list" test "$(jq_get "d['ok'] and d['version'] == '1.200.0' and d['http'] == 200" <<< "$out")" = True
+touch "$PK/auth"
+out=$(tsctl update test-proxy "$proxy_url" --json)
+check "proxy authentication is diagnosed" test "$(jq_get "d['reason'] == 'auth' and d['connect'] == 407" <<< "$out")" = True
+rm -f "$PK/auth"
+check "proxy check does not change saved settings" test -z "$(tsctl config get UPDATE_PROXY)"
+check "proxy check does not touch release cache" test "$before" = "$(cat "$DATA/run/update.json")"
+check "official alternate is the default" test "$(tsctl config get UPDATE_MIRRORS)" = https://dl.tailscale.com
+for bad_url in 'http://example.org' 'https://a@b.test' 'https://a.test?key=value' 'https://a.test/../escape' 'https://a.test:65536' 'https://a.test,,https://b.test'; do
+  if tsctl config set UPDATE_MIRRORS "$bad_url" >/dev/null 2>&1; then bad "accepted invalid mirror"; else ok "rejects invalid mirror"; fi
+done
+out=$(tsctl config set UPDATE_MIRRORS '' UPDATE_PROXY 'http://private@test.invalid:8080' 2>&1)
+check "invalid proxy omitted from diagnostics" test "$out" = "invalid value for UPDATE_PROXY"
+check "invalid proxy leaves mirror list unchanged" test "$(tsctl config get UPDATE_MIRRORS)" = https://dl.tailscale.com
+check "accepts SOCKS5h proxy" tsctl config set UPDATE_PROXY socks5h://127.0.0.1:1
+out=$(tsctl update test-proxy --json)
+check "saved proxy failure identifies connection problem" test "$(jq_get "d['reason']" <<< "$out")" = connect
+out=$(TSX_DL_TRIES=1 tsctl update check --json)
+check "proxy failure does not silently go direct" grep -q 'via proxy' <<< "$out"
+check "proxy address omitted from error" test "$(jq_get "'127.0.0.1' not in d['error']" <<< "$out")" = True
+tsctl config set UPDATE_PROXY "" >/dev/null
+pkg=tailscale_1.200.0_$TARBALL_ARCH.tgz
+mkdir -p "$PK"/{mirror,origin}/stable
+cp "$PK/stable/$pkg.sha256" "$PK/origin/stable/"
+cp "$PK/stable/$pkg" "$PK/mirror/stable/"
+echo invalid > "$PK/mirror/stable/$pkg.sha256"
+echo truncated > "$PK/origin/stable/$pkg"
+primary=$TSX_PKGS_BASE
+out=$(TSX_PKGS_ALT="$primary" TSX_PKGS_BASE="$primary/missing" tsctl update check --json)
+check "official metadata falls back" test "$(jq_get "d['available']" <<< "$out")" = True
+# Exercise the real fetch pipeline without swapping the installed binaries.
+fetch_test() {
+  "$BB" sh -s -- "$MODDIR" "$PK" "$TARBALL_ARCH" <<'SH'
+  MODDIR=$1
+  . "$MODDIR/scripts/common.sh"
+  . "$MODDIR/scripts/update.sh"
+  config_load
+  pick_downloader
+  name=tailscale_1.200.0_$3
+  expected=$(awk '{print $1}' "$2/stable/$name.tgz.sha256")
+  fetch_archive "$name" "$2/test.tgz" 1.200.0 "$expected" && cmp -s "$2/test.tgz" "$2/stable/$name.tgz"
+SH
+}
+check "official alternate replaces bad primary archive" env TSX_PKGS_BASE="$primary/origin" TSX_PKGS_ALT="$primary" "$BB" sh "$MODDIR/scripts/tsctl" update apply 1.200.0 --json
+check "official fallback archive verified" grep -q "verified archive from alternate" "$DATA/logs/tsctl.log"
+tsctl rollback >/dev/null
+tsctl config set UPDATE_MIRRORS "$primary/missing,$primary/mirror/" >/dev/null
+TSX_PKGS_BASE="$primary/origin" check "custom fallback chain replaces partial file" fetch_test
+check "mirror did not supply checksum" test "$(grep -c 'GET /mirror/.*sha256' "$PK/server.log")" = 0
+tsctl config set UPDATE_MIRRORS "" >/dev/null
+if TSX_PKGS_BASE="$primary/origin" fetch_test; then bad "empty mirrors disabled"; else ok "empty mirrors disabled"; fi
+tsctl config set UPDATE_MIRRORS https://dl.tailscale.com >/dev/null
 mkdir "$DATA/backup/update-pending"
 out=$(tsctl update apply --json | tail -n 1)
 check "backup commit failure blocks updates" grep -q 'could not record a complete backup' <<< "$out"
@@ -490,7 +568,7 @@ out=$(tsctl update apply 1.200.0 --detach --json)
 check "a detached update returns immediately" test "$(jq_get "str(d['started'])" <<< "$out")" = True
 check "the worker is reported as running" wait_until 10 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -q '\"running\":true'"
 out=$(tsctl update status --json)
-check "the worker reports a phase" grep -Eq '"phase":"(start|download|verify|unpack|backup|install|restart)"' <<< "$out"
+check "the worker reports a phase" grep -Eq '"phase":"(start|checksum|download|verify|unpack|backup|install|restart)"' <<< "$out"
 out=$(tsctl update apply 1.200.0 --detach --json)
 check "second detached start cannot overwrite worker status" grep -q 'already running' <<< "$out"
 has_progress() {
@@ -523,7 +601,7 @@ out=$("$BB" sh -s -- "$MODDIR" "$T" <<'SH'
   . "$MODDIR/scripts/common.sh"
   . "$MODDIR/scripts/update.sh"
   UPDATE_TRANSFER=$2/metadata
-  echo "1 3 $2/sample" > "$UPDATE_TRANSFER"
+  echo "1 3 primary $2/sample" > "$UPDATE_TRANSFER"
   printf abc > "$2/sample"
   printf "HTTP/1.1 302 Found\r\nContent-Length: 91\r\n\r\nHTTP/2 200\r\nTransfer-Encoding: chunked\r\n\r\n" > "$2/sample.headers"
   download_json
