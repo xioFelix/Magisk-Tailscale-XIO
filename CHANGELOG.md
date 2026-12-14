@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep the module description in sync when status display is turned off or back on while the supervisor runs.
 - Show real download progress and retry counts in the WebUI, including resumed transfers. If the server omits the total, show bytes received without guessing a percentage.
 - Keep failure details visible with a shortcut to the `tsctl` log. Report release-list, checksum, installation and recovery failures separately.
 - Allow another update or rollback in the same session, including recovery from interrupted installation. Prevent overlapping workers from overwriting progress.

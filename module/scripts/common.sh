@@ -243,7 +243,7 @@ is_config_key() {
   case " $CONFIG_KEYS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
-config_load() {
+config_load() { # [ONLY_KEY] resets defaults, then reads matching settings
   config_defaults
   [ -f "$CONF_FILE" ] || return 0
   local line key val
@@ -251,6 +251,7 @@ config_load() {
     case $line in '' | '#'* | ' '* | '	'*) continue ;; esac
     case $line in *=*) ;; *) continue ;; esac
     key=${line%%=*}
+    [ -z "$1" ] || [ "$1" = "$key" ] || continue
     val=${line#*=}
     case $val in
       \"*) val=${val#\"}; val=${val%%\"*} ;;
@@ -524,16 +525,26 @@ status_text() {
 }
 
 # update_description [STATE]
-update_description() {
+# The supervisor can outlive configuration changes. Isolate the refresh from
+# its runtime flags, and keep slow daemon queries outside the write lock.
+update_description() (
   local prop="$MODDIR/module.prop" base text cur tmp
   [ -f "$prop" ] || return 0
   base=$(cat "$MODDIR/description.txt" 2>/dev/null)
   [ -n "$base" ] || base=$DEFAULT_DESC
+  config_load STATUS_IN_DESCRIPTION
   if [ "$STATUS_IN_DESCRIPTION" = 1 ]; then
     text="$(status_text "${1:-$(daemon_state)}") ｜ $base"
   else
     text=$base
   fi
+  # A concurrent config set may have completed while status_text was waiting.
+  # Its own refresh will publish the new setting, so discard stale output.
+  local enabled="$STATUS_IN_DESCRIPTION"
+  exec 6>> "$RUN_DIR/description.lock" || return 1
+  flock 6 || return 1
+  config_load STATUS_IN_DESCRIPTION
+  [ "$enabled" = "$STATUS_IN_DESCRIPTION" ] || return 0
   cur=$(prop_get description "$prop")
   [ "$cur" = "$text" ] && return 0
   tmp=$prop.tmp.$$
@@ -542,4 +553,4 @@ update_description() {
     { print }
     END { if (!done) print "description=" d }
   ' "$prop" > "$tmp" && mv -f "$tmp" "$prop"
-}
+)

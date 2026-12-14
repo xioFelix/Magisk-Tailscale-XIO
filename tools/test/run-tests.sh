@@ -348,7 +348,10 @@ check "restart applies the SOCKS5 flag" grep -q -- "--socks5-server=127.0.0.1:10
 tsctl config set TS_SOCKS5 0 > /dev/null
 tsctl config set STATUS_IN_DESCRIPTION 0 > /dev/null
 check "status can be hidden from the description" test "$(desc)" = "$(cat "$MODDIR/description.txt")"
+sleep 2
+check "supervisor keeps status hidden across refreshes" test "$(desc)" = "$(cat "$MODDIR/description.txt")"
 tsctl config set STATUS_IN_DESCRIPTION 1 > /dev/null
+check "status can be shown again without restarting" wait_until 5 grep -q 'Connected · 100.64.0.1' "$MODDIR/module.prop"
 
 echo "== login"
 echo NeedsLogin > "$MOCK/backend"
