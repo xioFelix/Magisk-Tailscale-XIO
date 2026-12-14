@@ -2,11 +2,23 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Installation](#installation) · [Downloads and proxies](#downloads-and-proxies) · [Troubleshooting](#troubleshooting) · [Privacy](#privacy-and-diagnostics) · [Development](#development)
+[Screenshots](#screenshots) · [Installation](#installation) · [Downloads and proxies](#downloads-and-proxies) · [Troubleshooting](#troubleshooting) · [Privacy](#privacy-and-diagnostics) · [Development](#development)
 
 Run [Tailscale](https://tailscale.com) on a rooted Android phone. This is a Magisk / KernelSU / APatch module that follows official Tailscale stable releases automatically and ships a WebUI.
 
 **Unofficial module, not affiliated with Tailscale Inc.** Tailscale is a trademark of Tailscale Inc. The `tailscale` and `tailscaled` binaries bundled in the module are the official static builds, verified against the SHA-256 published by Tailscale at build time.
+
+## Screenshots
+
+Open [Overview](#webui) to check the connection and installed versions. The GIF shows a quick update from confirmation to restart. If a download fails, open [Update downloads](#testing-a-proxy) to test the proxy and see what to check next.
+
+<p align="center">
+  <a href="docs/images/overview-en.png"><img src="docs/images/overview-en.png" width="264" alt="Connected device, installed versions and rollback option"></a>
+  <a href="docs/images/quick-update-en.gif"><img src="docs/images/quick-update-en.gif" width="264" alt="Quick update in dark mode showing confirmation, download progress, restart and completion"></a>
+  <a href="docs/images/proxy-en.png"><img src="docs/images/proxy-en.png" width="264" alt="Official fallback mirror and a failed proxy test suggesting checks for the address, port and service"></a>
+</p>
+
+The WebUI uses sample data in these previews. Device and account names, IP addresses, MagicDNS names and the proxy endpoint are masked.
 
 ## Features
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add redacted WebUI screenshots and quick update GIFs to the English and Simplified Chinese guides.
 - Try the official fallback after download failures. Support ordered HTTPS archive mirrors and a dedicated update proxy. Check archives against official SHA-256 digests before unpacking.
 - Test proxy connectivity before saving. Report connection, DNS, authentication, TLS and upstream errors without exposing proxy addresses in diagnostics.
 - Improve large-text and small-screen layouts. Package only runtime files and use generic preview device names.

@@ -2,11 +2,23 @@
 
 [English](README.md) · **简体中文**
 
-[安装](#安装) · [更新下载与代理](#更新下载与代理) · [故障排查](#故障排查) · [隐私与诊断](#隐私与诊断) · [开发](#开发)
+[界面预览](#界面预览) · [安装](#安装) · [更新下载与代理](#更新下载与代理) · [故障排查](#故障排查) · [隐私与诊断](#隐私与诊断) · [开发](#开发)
 
 在已 root 的 Android 手机上运行 [Tailscale](https://tailscale.com)。这是一个 Magisk / KernelSU / APatch 模块，自动跟随 Tailscale 官方 stable 版本更新，并带一个图形界面。
 
 **非官方模块，与 Tailscale Inc. 无关。** Tailscale 是 Tailscale Inc. 的商标。模块内的 `tailscale` / `tailscaled` 是官方发布的静态二进制，构建时会校验官方提供的 SHA-256。
+
+## 界面预览
+
+在[图形界面](#图形界面)的「概览」中查看连接状态和当前版本。动图演示了确认更新、查看下载进度、重启服务到更新完成的过程。下载失败时，打开[更新下载](#更新下载与代理)，点「测试代理」查看原因和排查建议。
+
+<p align="center">
+  <a href="docs/images/overview-zh.png"><img src="docs/images/overview-zh.png" width="264" alt="已连接设备的运行状态、当前版本和回滚入口"></a>
+  <a href="docs/images/quick-update-zh.gif"><img src="docs/images/quick-update-zh.gif" width="264" alt="深色模式下的快速更新动图，展示确认、下载进度、服务重启和完成提示"></a>
+  <a href="docs/images/proxy-zh.png"><img src="docs/images/proxy-zh.png" width="264" alt="官方备用镜像和代理连接失败提示，建议检查地址、端口及代理服务"></a>
+</p>
+
+截图和动图均使用演示数据，设备名、账号、IP 地址、MagicDNS 名称和代理地址均已打码。
 
 ## 功能
 
