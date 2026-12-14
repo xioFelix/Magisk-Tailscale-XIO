@@ -4,3 +4,20 @@ __pycache__/
 .DS_Store
 .workbuddy-ai/
 .cache/
+
+# Local diagnostics, signing files and device snapshots
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.jks
+*.keystore
+*.state
+*.log
+*.zip
+*.tgz
+*.har
+*.pcap*
+module/bin/
+module/module.prop

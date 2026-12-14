@@ -2,6 +2,8 @@
 
 [English](README.md) · **简体中文**
 
+[安装](#安装) · [更新下载与代理](#更新下载与代理) · [故障排查](#故障排查) · [隐私与诊断](#隐私与诊断) · [开发](#开发)
+
 在已 root 的 Android 手机上运行 [Tailscale](https://tailscale.com)。这是一个 Magisk / KernelSU / APatch 模块，自动跟随 Tailscale 官方 stable 版本更新，并带一个图形界面。
 
 **非官方模块，与 Tailscale Inc. 无关。** Tailscale 是 Tailscale Inc. 的商标。模块内的 `tailscale` / `tailscaled` 是官方发布的静态二进制，构建时会校验官方提供的 SHA-256。
@@ -19,6 +21,8 @@
 - **设备名**：Android 内核的主机名是 `localhost`。模块让 tailscaled 在独立的 UTS 命名空间里使用「厂商-型号」作为主机名，和旧模块的上报方式一致，所以迁移后机器名和 MagicDNS 名称保持不变。系统其他部分不受影响。
 
 ## 安装
+
+需要已获取 root 权限的 Android 设备，以及 Magisk、KernelSU 或 APatch。安装前请核对 CPU 架构。已有旧模块时先阅读迁移说明。若需要核对安装包，下载同一 Release 下的 ZIP 和 `.sha256` 文件，在两者所在目录运行 `sha256sum -c 文件名.zip.sha256`。
 
 1. 从 [Releases](../../releases/latest) 下载 `tailscale_xio-v*.zip`。
 2. 在 Magisk / KernelSU / APatch 里安装 zip，然后重启手机。
@@ -62,7 +66,7 @@ su -c tsctl update apply    # 快速更新（不重启手机）
 su -c tsctl update status   # 查看后台快速更新的进度
 su -c tsctl rollback        # 恢复更新前的二进制
 su -c tsctl logs tailscaled 200
-su -c tsctl doctor          # 诊断信息，报告问题时附上
+su -c tsctl doctor          # 仅在本机查看，分享前先脱敏
 su -c tailscale status      # 已指向本模块守护进程的官方 CLI
 ```
 
@@ -82,6 +86,8 @@ su -c tailscale status      # 已指向本模块守护进程的官方 CLI
 | `TS_VERBOSE` | `0` | 日志详细程度 |
 | `TS_EXTRA_ARGS` | 空 | 额外传给 tailscaled 的参数（高级用法） |
 | `UPDATE_TRACK` | `stable` | 快速更新使用的渠道：`stable` 或 `unstable` |
+| `UPDATE_MIRRORS` | `https://dl.tailscale.com` | 压缩包备用根地址，最多 3 个，用英文逗号分隔。留空关闭压缩包回退 |
+| `UPDATE_PROXY` | 空 | 快更专用代理，留空直连。不会改变 Tailscale 流量或手机的系统代理 |
 | `STATUS_IN_DESCRIPTION` | `1` | 在模块描述里显示运行状态 |
 | `KEEP_DATA_ON_UNINSTALL` | `1` | 卸载模块时保留登录状态 |
 | `LOG_MAX_KB` | `1024` | 日志文件超过这个大小（KB）后轮转 |
@@ -113,6 +119,56 @@ MagicDNS 名称（`*.ts.net`）只有在 sing-box 能拿到域名时（开启嗅
   失败时可在弹窗查看原因，点「查看日志」直达 `tsctl` 日志。版本卡片会保留上次后台任务的失败信息。触感反馈取决于 WebUI 宿主是否支持振动，可在设置里关闭。系统开启减少动态效果时，页面会停用动效和触感反馈。
 - 版本号格式是 `v<Tailscale 版本>-r<模块修订号>`。`versionCode` 用 `YYYYMMDDNN`，保证始终递增。
 
+## 更新下载与代理
+
+打开 **概览 → 版本 → 更新下载**，也可以在设置页找到同名卡片。这里的设置只影响手机上的快速更新。模块 ZIP 和 `update.json` 由 root 管理器下载，不能通过此处设置加速。
+
+### 选择下载来源
+
+1. 先请求 [官方主站](https://pkgs.tailscale.com/stable/)。版本列表和 SHA-256 请求失败时会尝试 [官方备用站](https://dl.tailscale.com/stable/)。两个官方来源都不可用时，更新停止。
+2. 压缩包默认依次使用主站和官方备用站。可将备用列表改为最多三个 HTTPS 根地址，每行一个。建议把官方备用站放在第一行。选择“恢复默认”后再保存，可恢复官方备用站并清空代理。
+3. 根地址后会自动追加 `/<渠道>/tailscale_<版本>_<架构>.tgz`。例如 `https://mirror.example.org/ts` 需要提供 `/ts/stable/tailscale_1.106.5_arm64.tgz`。示例域名仅用来说明目录结构。
+4. 同一来源支持断点续传。切换来源会从头下载，避免拼接不同文件。校验不符会尝试下一来源。所有来源都失败时保留原版本，不执行解压或替换。
+
+备用域名不保证网络路径独立。进度条显示当前来源、实际接收量和尝试次数。若服务器未提供文件总大小，则只显示已下载字节。
+
+### 测试并保存代理
+
+使用手机可访问的 HTTP、HTTPS、SOCKS5 或 SOCKS5h 代理，格式为 `协议://主机:端口`。`127.0.0.1` 代表手机本身。`socks5h` 由代理解析目标域名。请使用免认证地址，禁止在配置中放入账号、密码、令牌或查询参数。
+
+点击 **测试代理** 会通过当前输入的代理读取官方版本列表，并检查 HTTPS 和版本字段。每个官方站点最多等待 10 秒。成功会显示来源和该次请求耗时。测试不会下载完整压缩包，不修改设置或更新缓存，也不保证大文件传输一定成功。
+
+保存新代理时会自动测试，30 秒内可复用本页最近一次成功结果。测试失败时可以取消并保留旧配置，或明确选择“仍然保存”。已配置代理时不会在连接失败后自动直连。修改后下次检查或快更即生效，无需重启服务。
+
+在手机 root 终端也可以执行以下命令。示例端口需替换成你的代理端口。
+
+```sh
+tsctl update test-proxy socks5h://127.0.0.1:1080 --json
+tsctl config set UPDATE_PROXY socks5h://127.0.0.1:1080
+tsctl update test-proxy --json
+tsctl config set UPDATE_MIRRORS https://dl.tailscale.com
+tsctl config set UPDATE_PROXY ''
+tsctl update check --json
+```
+
+## 故障排查
+
+| 现象 | 建议 |
+| --- | --- |
+| curl 5 或 6 | 分别检查代理主机名和目标域名的 DNS。支持远端解析时可用 `socks5h` |
+| curl 7 或 28 | 核实代理服务、地址和端口。超时也可能发生在上游网络 |
+| CONNECT 407 或 403 | 分别表示代理要求认证或拒绝访问。检查代理规则和免认证端口 |
+| curl 35 或 60 | 检查设备时间、证书链和 TLS 连接。保留证书校验 |
+| curl 97 | 检查 SOCKS 协议、认证要求和代理上游 |
+| 校验失败 | 检查镜像是否返回完整的原始压缩包，确认渠道和架构，尝试恢复默认 |
+| 更新被中断 | 先查看 `tsctl update status --json`。若提示需要恢复，可在版本卡片回滚或运行 `tsctl rollback`。旧模块迁移恢复使用 `tsctl migrate restore` |
+
+## 隐私与诊断
+
+- 登录状态、备份和迁移副本可能含节点私钥。不要上传数据目录、原始诊断输出、登录链接、Auth Key 或未经处理的截图。
+- `tsctl doctor` 会隐藏更新代理、镜像和额外启动参数的配置值。网络检查和日志仍可能包含主机名、IP、账号和内部域名。反馈时只提交必要的脱敏片段、模块版本、架构、更新阶段和错误码。
+- 默认卸载保留登录信息。需要清除数据时，在卸载前关闭“卸载模块时保留登录状态”，先确认备份和恢复方式。
+
 ## 文件位置
 
 | 路径 | 内容 |
@@ -138,9 +194,11 @@ MagicDNS 名称（`*.ts.net`）只有在 sing-box 能拿到域名时（开启嗅
 
 需要发布不涉及 Tailscale 版本变化的模块改动时，先在 `CHANGELOG.md` 的 `## Unreleased` 下面写更新说明，再勾选 **force** 运行 Release。
 
-Release 失败时会自动开一个标题为 `Release workflow is failing` 的 issue，后续每次失败追加评论，恢复正常后自动关闭。定时任务失败不会有人盯着 Actions 页面，这条 issue 就是唯一能主动通知到你的信号——模块会静默地停止跟随上游版本。
+Release 失败时工作流会创建或更新 `Release workflow is failing` 议题，恢复后自动关闭。
 
 ## 开发
+
+在独立 Linux 测试环境中运行。Shell 测试依赖 Bash、BusyBox、ShellCheck、Python 3、curl、OpenSSL、zip 和 unzip。WebUI 测试还需要 Playwright 与 Chromium。完整测试需要相应的系统权限，不能直接在运行生产节点的目录里测试。
 
 ```sh
 tools/test/run-tests.sh            # shellcheck，加上在 busybox ash 下对 tsctl、安装和卸载脚本的功能测试（使用 mock 二进制）

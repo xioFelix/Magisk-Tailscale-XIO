@@ -2,6 +2,8 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
+[Installation](#installation) · [Downloads and proxies](#downloads-and-proxies) · [Troubleshooting](#troubleshooting) · [Privacy](#privacy-and-diagnostics) · [Development](#development)
+
 Run [Tailscale](https://tailscale.com) on a rooted Android phone. This is a Magisk / KernelSU / APatch module that follows official Tailscale stable releases automatically and ships a WebUI.
 
 **Unofficial module, not affiliated with Tailscale Inc.** Tailscale is a trademark of Tailscale Inc. The `tailscale` and `tailscaled` binaries bundled in the module are the official static builds, verified against the SHA-256 published by Tailscale at build time.
@@ -19,6 +21,8 @@ Run [Tailscale](https://tailscale.com) on a rooted Android phone. This is a Magi
 - **Device name**: the Android kernel hostname is `localhost`. The module makes tailscaled report "<manufacturer>-<model>" as its hostname from a private UTS namespace, matching how the old module reported it, so the machine name and MagicDNS name stay the same after migrating. Nothing else on the system is affected.
 
 ## Installation
+
+Use a rooted Android device with Magisk, KernelSU or APatch. Check the CPU architecture and read the migration steps first if another module is installed. To verify the ZIP, download its matching `.sha256` file from the same release and run `sha256sum -c filename.zip.sha256` in the download directory.
 
 1. Download `tailscale_xio-v*.zip` from [Releases](../../releases/latest).
 2. Install the zip in Magisk / KernelSU / APatch, then reboot.
@@ -62,7 +66,7 @@ su -c tsctl update apply    # quick update (no reboot)
 su -c tsctl update status   # progress of a quick update running in the background
 su -c tsctl rollback        # restore the binaries from before the update
 su -c tsctl logs tailscaled 200
-su -c tsctl doctor          # diagnostics, attach this when reporting a problem
+su -c tsctl doctor          # local diagnostics, redact before sharing
 su -c tailscale status      # the official CLI, pointed at this module's daemon
 ```
 
@@ -82,6 +86,8 @@ Settings live in `/data/adb/tailscale_xio/config/settings.conf` and can also be 
 | `TS_VERBOSE` | `0` | tailscaled log verbosity |
 | `TS_EXTRA_ARGS` | empty | Extra flags passed to tailscaled (advanced) |
 | `UPDATE_TRACK` | `stable` | Release track for the quick update: `stable` or `unstable` |
+| `UPDATE_MIRRORS` | `https://dl.tailscale.com` | Up to three comma-separated HTTPS archive fallback roots. Empty disables archive fallback |
+| `UPDATE_PROXY` | empty | Proxy for quick updates only. Empty uses direct access. Does not change device or tailnet routing |
 | `STATUS_IN_DESCRIPTION` | `1` | Show live status in the module description |
 | `KEEP_DATA_ON_UNINSTALL` | `1` | Keep the login state when the module is removed |
 | `LOG_MAX_KB` | `1024` | Rotate a log file once it grows beyond this size (KB) |
@@ -113,6 +119,56 @@ MagicDNS names (`*.ts.net`) can only be routed by domain to this outbound when s
   If an operation fails, the dialog explains why and links to the `tsctl` log. The Versions card keeps the last worker failure visible. Haptic feedback requires a host with vibration support and can be turned off in Settings. Reduced motion disables both animation and haptics.
 - Versions are `v<Tailscale version>-r<module revision>`. `versionCode` uses `YYYYMMDDNN` so that it always increases.
 
+## Downloads and proxies
+
+Open **Overview → Versions → Update downloads**, or find the same card in Settings. These settings apply to on-device quick updates. The root manager downloads the module ZIP and `update.json` separately.
+
+### Download order
+
+1. The [primary server](https://pkgs.tailscale.com/stable/) supplies the version list and SHA-256 digest. Failed requests use the [official fallback](https://dl.tailscale.com/stable/). If both are unavailable, the update stops.
+2. Archives use the primary first, then the configured list. By default the list contains the official fallback. Enter up to three HTTPS roots, one per line. Keep the official fallback first if possible. Choose **Reset to defaults**, then save to restore it and clear the proxy.
+3. Each root must serve `/<track>/tailscale_<version>_<arch>.tgz`. For example, `https://mirror.example.org/ts` would serve `/ts/stable/tailscale_1.106.5_arm64.tgz`. This example domain is a placeholder.
+4. Retries on the same server can resume. Switching servers discards partial data. A checksum mismatch moves to the next source. If no archive matches the official digest, nothing is unpacked or installed.
+
+The two official domains may share a network path. Progress shows the source, received bytes and retry count. Without a total size the UI omits the percentage.
+
+### Testing a proxy
+
+Use a reachable HTTP, HTTPS, SOCKS5 or SOCKS5h endpoint in `scheme://host:port` format. On the phone, `127.0.0.1` refers to the phone itself. SOCKS5h resolves the destination through the proxy. Use a proxy without authentication. Keep usernames, passwords, tokens and query parameters out of the settings.
+
+**Test proxy** requests the official version list through the entered proxy and checks HTTPS and the version field. Each official server has a 10-second timeout. A successful result shows the source and request duration. This test leaves saved settings and the update cache unchanged. It does not verify large transfers.
+
+Saving a new proxy runs this check automatically, reusing a successful result on the same form for up to 30 seconds. A failure lets you cancel or explicitly choose **Save anyway**. A failed proxy never triggers a direct connection. Changes take effect on the next check or quick update without a daemon restart.
+
+In a root shell on the phone, replace the sample port with the port of your own proxy.
+
+```sh
+tsctl update test-proxy socks5h://127.0.0.1:1080 --json
+tsctl config set UPDATE_PROXY socks5h://127.0.0.1:1080
+tsctl update test-proxy --json
+tsctl config set UPDATE_MIRRORS https://dl.tailscale.com
+tsctl config set UPDATE_PROXY ''
+tsctl update check --json
+```
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| curl 5 or 6 | Proxy or destination DNS respectively. Try `socks5h` if remote resolution is supported |
+| curl 7 or 28 | Proxy service, address and port. A timeout can also indicate an upstream issue |
+| CONNECT 407 or 403 | Proxy authentication required or access denied. Check the rules and use a port without authentication |
+| curl 35 or 60 | Device clock, TLS connection and certificate chain. Keep verification enabled |
+| curl 97 | SOCKS protocol, authentication requirements and upstream connectivity |
+| Checksum mismatch | Confirm the mirror serves the original archive for your track and architecture, or restore defaults |
+| Interrupted update | Check `tsctl update status --json`. If recovery is required, use the Versions card or `tsctl rollback`. Legacy migration recovery uses `tsctl migrate restore` |
+
+## Privacy and diagnostics
+
+- State, backup and migration files can contain private node keys. Never upload the data directory, raw diagnostics, login links, auth keys or unredacted screenshots.
+- `tsctl doctor` masks update proxy, mirror and extra argument settings. Network checks and logs can still expose hostnames, IP addresses, account names and private domains. Include only the relevant redacted lines, module version, architecture, phase and error code in reports.
+- Uninstall keeps login data by default. To remove it, verify your backup and recovery options before disabling **Keep login state on uninstall** and removing the module.
+
 ## File locations
 
 | Path | Contents |
@@ -138,9 +194,11 @@ The data directory is separate from the module directory, so updating or reinsta
 
 To ship a module change that does not involve a Tailscale version bump, write the notes under `## Unreleased` in `CHANGELOG.md`, then run Release with **force** checked.
 
-When a release fails, the workflow opens an issue titled `Release workflow is failing`, comments on it on each further failure, and closes it once things recover. Nobody watches the Actions page for a scheduled job, so that issue is the only signal you get; without it the module would quietly stop following upstream.
+A failed release opens or updates the `Release workflow is failing` issue. Recovery closes it automatically.
 
 ## Development
+
+Use an isolated Linux environment with Bash, BusyBox, ShellCheck, Python 3, curl, OpenSSL, zip and unzip. Browser tests require Playwright and Chromium. Run the full suite with the required system privileges away from production nodes.
 
 ```sh
 tools/test/run-tests.sh            # shellcheck, plus functional tests of tsctl, the installer and the uninstaller under busybox ash, against mock binaries

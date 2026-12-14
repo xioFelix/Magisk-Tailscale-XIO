@@ -48,10 +48,20 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-fetch() { curl -fsSL --retry 3 --connect-timeout 20 -o "$2" "$1"; }
+fetch() {
+  local url=$1 output=$2
+  local args=(-fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --speed-limit 1024 --speed-time 25 -o "$output")
+  curl "${args[@]}" "$url" && return 0
+  [[ $url == https://pkgs.tailscale.com/* ]] || return 1
+  echo "Primary download failed. Trying dl.tailscale.com" >&2
+  curl "${args[@]}" "https://dl.tailscale.com/${url#https://pkgs.tailscale.com/}"
+}
 
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
 if [ -z "$TS_VERSION" ]; then
-  TS_VERSION=$(curl -fsSL --retry 3 "$PKGS/$TRACK/?mode=json&os=linux" | jq -r .TarballsVersion)
+  fetch "$PKGS/$TRACK/?mode=json&os=linux" "$WORK/release.json"
+  TS_VERSION=$(jq -r .TarballsVersion "$WORK/release.json")
 fi
 [[ $TS_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad Tailscale version: '$TS_VERSION'"
 : "${VERSION:=v$TS_VERSION-dev}"
@@ -73,16 +83,19 @@ ts_arch() {
   esac
 }
 
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
 STAGE=$WORK/stage
 mkdir -p "$STAGE" "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
 echo "==> Tailscale XIO $VERSION ($VERSION_CODE), Tailscale $TS_VERSION, arch: $ARCHES"
-cp -a "$ROOT/module/." "$STAGE/"
-find "$STAGE" -name .DS_Store -type f -delete
-rm -f "$STAGE/module.prop.in"
+# Package only runtime files. Local logs, editor backups and device state
+# must never end up in a published module, even in a dirty checkout.
+for f in META-INF/com/google/android/{update-binary,updater-script} action.sh customize.sh service.sh uninstall.sh \
+  defaults/settings.conf scripts/{common.sh,migration.sh,update.sh,tsctl} system/bin/{tailscale,tsctl} \
+  webroot/{app.js,index.html,style.css}; do
+  mkdir -p "$STAGE/$(dirname "$f")"
+  cp "$ROOT/module/$f" "$STAGE/$f"
+done
 sed -e "s|@VERSION@|$VERSION|" -e "s|@VERSION_CODE@|$VERSION_CODE|" \
   -e "s|@DESCRIPTION@|$DESCRIPTION|" -e "s|@UPDATE_JSON@|$UPDATE_JSON|" \
   "$ROOT/module/module.prop.in" > "$STAGE/module.prop"
@@ -93,6 +106,7 @@ for a in "${arch_list[@]}"; do
   t=$(ts_arch "$a")
   name=tailscale_${TS_VERSION}_$t
   tgz=$WORK/$name.tgz
+  cache_download=0
   if [ -n "$TARBALL_DIR" ]; then
     cp "$TARBALL_DIR/$name.tgz" "$tgz" || die "missing $TARBALL_DIR/$name.tgz"
     [ -f "$TARBALL_DIR/$name.tgz.sha256" ] && cp "$TARBALL_DIR/$name.tgz.sha256" "$tgz.sha256"
@@ -104,15 +118,16 @@ for a in "${arch_list[@]}"; do
     echo "--> downloading $name.tgz"
     fetch "$PKGS/$TRACK/$name.tgz" "$tgz" || die "download failed: $PKGS/$TRACK/$name.tgz"
     fetch "$PKGS/$TRACK/$name.tgz.sha256" "$tgz.sha256" || die "checksum download failed"
-    if [ -n "$CACHE_DIR" ]; then
-      cp "$tgz" "$CACHE_DIR/$name.tgz"
-      cp "$tgz.sha256" "$CACHE_DIR/$name.tgz.sha256"
-    fi
+    cache_download=1
   fi
   if [ -f "$tgz.sha256" ]; then
     want=$(awk '{ print $1; exit }' "$tgz.sha256")
     got=$(sha256sum "$tgz" | awk '{ print $1 }')
     [ "$want" = "$got" ] || die "checksum mismatch for $name.tgz (want $want, got $got)"
+    if [ "$cache_download" = 1 ] && [ -n "$CACHE_DIR" ]; then
+      cp "$tgz" "$CACHE_DIR/$name.tgz"
+      cp "$tgz.sha256" "$CACHE_DIR/$name.tgz.sha256"
+    fi
     echo "    sha256 ok: $got"
   elif [ -z "$TARBALL_DIR" ]; then
     die "no checksum for $name.tgz"
