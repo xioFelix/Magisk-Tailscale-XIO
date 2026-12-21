@@ -63,6 +63,12 @@ const I18N = {
     login_waiting: '在浏览器完成登录后，这里会自动更新。',
     machine_auth_desc: '这台设备需要 tailnet 管理员在后台批准后才能连接。',
     health: '健康检查', proxies: '本地代理',
+    routes_off: '子网路由已关闭', routes_help: '其他节点发布了子网路由。只访问 Tailscale 设备时可以保持关闭。开启前请确认远端网段与当前局域网不重叠。',
+    system_dns: '使用系统 DNS', dns_missing: 'Tailscale 无法读取 /etc/resolv.conf。此设备可由 Android 管理 DNS。',
+    dns_confirm: '仅在此设备关闭「接受管理后台的 DNS 设置」。依赖 MagicDNS 或私有 DNS 的名称可能无法解析。可在设置中重新开启。',
+    dns_retry: '已关闭 Tailscale DNS。若刷新后仍有这条提示，可在方便时重启模块服务，连接会短暂中断。',
+    dns_help: '若系统没有 /etc/resolv.conf，开启后可能出现 DNS 读取错误。',
+    netlink_group: 'Android 路由规则解析失败（{0} 次）', netlink_note: 'tailscaled 无法解析部分规则删除通知。请用已知节点核对实际连通性。',
     versions: '版本', module: '模块', tailscale: 'Tailscale', latest_control: '控制面最新版本',
     latest_pkgs: '最新版本（{0}）', check_update: '检查更新', quick_update: '快速更新到 {0}',
     rollback_to: '回滚到 {0}', up_to_date: '已是最新版本', update_hint: '推荐通过 root 管理器更新模块。快更需要系统 curl 和可验证的 HTTPS 连接；开始在后台运行后可以离开本页。',
@@ -158,6 +164,12 @@ const I18N = {
     login_waiting: 'This updates by itself once you finish in the browser.',
     machine_auth_desc: 'A tailnet admin has to approve this device before it can connect.',
     health: 'Health', proxies: 'Local proxies',
+    routes_off: 'Subnet routes are off', routes_help: 'Peers advertise subnet routes. Leave this off for direct tailnet access. Check for overlap with your LAN before enabling it.',
+    system_dns: 'Use system DNS', dns_missing: 'Tailscale cannot read /etc/resolv.conf. Android can manage DNS on this device.',
+    dns_confirm: 'Turn off “Accept DNS settings from the admin console” on this device only? MagicDNS and private DNS names may stop resolving. You can turn it back on in Settings.',
+    dns_retry: 'Tailscale DNS is off. If this persists after refreshing, restart the module when a brief interruption is convenient.',
+    dns_help: 'Enabling this may cause DNS errors on devices without /etc/resolv.conf.',
+    netlink_group: 'Android routing rule parse failures ({0})', netlink_note: 'tailscaled could not parse some rule deletion notifications. Check connectivity against a known peer.',
     versions: 'Versions', module: 'Module', tailscale: 'Tailscale', latest_control: 'Latest (from control)',
     latest_pkgs: 'Latest ({0})', check_update: 'Check for updates', quick_update: 'Quick update to {0}',
     rollback_to: 'Roll back to {0}', up_to_date: 'Up to date', update_hint: 'Update the module through your root manager. Quick update needs system curl and verified HTTPS; it runs in the background, so you can leave this page.',
@@ -521,6 +533,30 @@ function kvRow(label, value, { copy = false, mono = false } = {}) {
   return `<div class="kv-row"><span>${esc(label)}</span>${v}</div>`;
 }
 
+const DNS_MISSING = /^(?:Tailscale failed to fetch the DNS configuration of your device: )?open \/etc\/resolv\.conf: no such file or directory$/;
+const ROUTES_OFF = 'Some peers are advertising routes but --accept-routes is false';
+
+function healthCards(d) {
+  const messages = (d.status?.Health || []).filter(Boolean);
+  const dns = messages.some(h => DNS_MISSING.test(h));
+  const routesOff = d.prefs?.RouteAll === false && messages.includes(ROUTES_OFF);
+  const other = messages.filter(h => !DNS_MISSING.test(h) && !(routesOff && h === ROUTES_OFF));
+  const canFix = dns && d.prefs?.CorpDNS === true && daemonRunning(d) && backend(d) === 'Running';
+  let html = '';
+  if (dns || other.length) {
+    html += `<section class="card"><h3>${esc(T('health'))}</h3>
+      ${other.length ? `<ul class="list small">${other.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : ''}
+      ${dns ? `<p class="small">${esc(T('dns_missing'))}</p>` : ''}
+      ${dns && d.prefs?.CorpDNS === false ? `<p class="small muted">${esc(T('dns_retry'))}</p>` : ''}
+      ${canFix ? `<div class="btn-row">${btn('system-dns', T('system_dns'), 'primary')}</div>` : ''}
+    </section>`;
+  }
+  if (routesOff) {
+    html += `<section class="card"><h3>${esc(T('routes_off'))}</h3><p class="small muted">${esc(T('routes_help'))}</p></section>`;
+  }
+  return html;
+}
+
 function renderOverview() {
   const el = $('#tab-overview');
   const d = S.data;
@@ -568,10 +604,7 @@ function renderOverview() {
     html += `<section class="card"><h3>${esc(T('st_machine_auth'))}</h3><p class="muted">${esc(T('machine_auth_desc'))}</p></section>`;
   }
 
-  const health = (st?.Health || []).filter(Boolean);
-  if (health.length) {
-    html += `<section class="card"><h3>${esc(T('health'))}</h3><ul class="list small">${health.map((h) => `<li>${esc(h)}</li>`).join('')}</ul></section>`;
-  }
+  html += healthCards(d);
 
   const cfg = d.config || {};
   if (cfg.TS_SOCKS5 === '1' || cfg.TS_HTTP_PROXY === '1') {
@@ -707,19 +740,20 @@ function renderSettings() {
   const exitPeers = peers(d).filter((x) => x.ExitNodeOption);
   const curExit = exitPeers.find((x) => x.ExitNode || (p.ExitNodeID && x.ID === p.ExitNodeID));
   const dis = !tsReady;
+  const userspace = c.TS_TUN === 'userspace-networking';
 
   const tsSection = `
     <div class="section-title">${esc(T('sec_tailscale'))}</div>
     <section class="card">
       ${!tsReady ? `<p class="small muted">${esc(T('need_running'))}</p>` : ''}
       ${field(T('hostname'), '', '', `<div class="inline"><input class="input" id="hostname" value="${esc(p.Hostname || '')}" placeholder="${esc(shortName(d.status?.Self))}" ${dis ? 'disabled' : ''}>${btn('save-hostname', T('save'), '', dis ? 'disabled' : '')}</div>`)}
-      ${field(T('exit_node'), '', T('exit_node_help'), `<div class="inline"><select class="input" id="exit-node" ${dis ? 'disabled' : ''}>
+      ${field(T('exit_node'), '', userspace ? T('exit_node_help') : '', `<div class="inline"><select class="input" id="exit-node" ${dis ? 'disabled' : ''}>
         <option value="">${esc(T('exit_node_none'))}</option>
         ${exitPeers.map((x) => `<option value="${esc((x.TailscaleIPs || [])[0] || '')}" ${x === curExit ? 'selected' : ''}>${esc(shortName(x))}${x.Online ? '' : ` (${esc(T('offline'))})`}</option>`).join('')}
       </select></div>`)}
       ${field(T('allow_lan'), sw('pref-allow-lan', p.ExitNodeAllowLANAccess, { disabled: dis }))}
       ${field(T('accept_routes'), sw('pref-accept-routes', p.RouteAll, { disabled: dis }))}
-      ${field(T('accept_dns'), sw('pref-accept-dns', p.CorpDNS, { disabled: dis }))}
+      ${field(T('accept_dns'), sw('pref-accept-dns', p.CorpDNS, { disabled: dis }), userspace ? '' : T('dns_help'))}
       ${field(T('advertise_exit'), sw('pref-advertise-exit', advertisesExit, { disabled: dis }))}
       ${field(T('advertise_routes'), '', T('advertise_routes_help'), `<div class="inline"><input class="input mono" id="adv-routes" value="${esc(routes.join(','))}" placeholder="192.168.1.0/24" ${dis ? 'disabled' : ''}>${btn('save-routes', T('save'), '', dis ? 'disabled' : '')}</div>`)}
       ${field(T('shields_up'), sw('pref-shields-up', p.ShieldsUp, { disabled: dis }), T('shields_up_help'))}
@@ -859,6 +893,22 @@ function logEntries() {
   return out;
 }
 
+// Keep the original records, severity counts and clipboard order intact.
+// Only group this exact Linux netmon diagnostic, never other netlink failures.
+const RULE_PARSE_ERROR = 'monitor: ip rule deleted; failed to parse netlink message: invalid route message attributes: netlink: attribute 20 is not a uint8; length: 8';
+
+function logRows(rows) {
+  const line = r => `<div class="logline lv-${r.lv}"><span class="lvtag">${LOG_TAG[r.lv] || ''}</span><span class="lvtext">${esc(r.text) || '&nbsp;'}</span></div>`;
+  const repeated = S.logs === 'tailscaled' ? rows.filter(r =>
+    r.lv === 'err' && r.text.replace(/^\d\d\/\d\d \d\d:\d\d:\d\d /, '') === RULE_PARSE_ERROR) : [];
+  if (repeated.length < 2) return rows.map(line).join('');
+  const grouped = new Set(repeated);
+  const details = `<details class="log-group"><summary>${esc(T('netlink_group', repeated.length))}</summary>
+    <p class="small muted">${esc(T('netlink_note'))}</p>${repeated.map(line).join('')}</details>`;
+  const last = repeated[repeated.length - 1];
+  return rows.map(r => r === last ? details : grouped.has(r) ? '' : line(r)).join('');
+}
+
 function paintLogs() {
   const box = $('#logbox');
   const bar = $('#logbar');
@@ -880,7 +930,7 @@ function paintLogs() {
 
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   box.innerHTML = shown.length
-    ? shown.map((r) => `<div class="logline lv-${r.lv}"><span class="lvtag">${LOG_TAG[r.lv] || ''}</span><span class="lvtext">${esc(r.text) || '&nbsp;'}</span></div>`).join('')
+    ? logRows(shown)
     : `<div class="logline lv-info"><span class="lvtag"></span><span class="lvtext muted">${esc(T('logs_empty'))}</span></div>`;
   box.scrollTop = atBottom ? box.scrollHeight : 0;
 }
@@ -1119,6 +1169,11 @@ const actions = {
   async up() { const r = await run('up', { timeout: 60000 }); await after(r); },
   async down() { const r = await run('down', { timeout: 30000 }); await after(r); },
   'goto-logs': () => switchTab('logs'),
+  async 'system-dns'() {
+    if (!(await confirmDialog(T('system_dns'), `<p>${esc(T('dns_confirm'))}</p>`))) return;
+    busy(T('system_dns'));
+    try { await setPref('accept-dns', 'false'); } finally { busy(); }
+  },
   async login() {
     busy(T('get_login_url'));
     const r = await run('login --json', { timeout: 45000 });

@@ -91,11 +91,11 @@ echo "==> Tailscale XIO $VERSION ($VERSION_CODE), Tailscale $TS_VERSION, arch: $
 # Package only runtime files. Local logs, editor backups and device state
 # must never end up in a published module, even in a dirty checkout.
 for f in META-INF/com/google/android/{update-binary,updater-script} action.sh customize.sh service.sh uninstall.sh \
-  defaults/settings.conf scripts/{common.sh,migration.sh,update.sh,tsctl} system/bin/{tailscale,tsctl} \
-  webroot/{app.js,index.html,style.css}; do
+  defaults/settings.conf scripts/{common.sh,migration.sh,update.sh,tsctl} system/bin/{tailscale,tsctl}; do
   mkdir -p "$STAGE/$(dirname "$f")"
   cp "$ROOT/module/$f" "$STAGE/$f"
 done
+bash "$ROOT/tools/build-webui.sh" "$STAGE/webroot"
 sed -e "s|@VERSION@|$VERSION|" -e "s|@VERSION_CODE@|$VERSION_CODE|" \
   -e "s|@DESCRIPTION@|$DESCRIPTION|" -e "s|@UPDATE_JSON@|$UPDATE_JSON|" \
   "$ROOT/module/module.prop.in" > "$STAGE/module.prop"

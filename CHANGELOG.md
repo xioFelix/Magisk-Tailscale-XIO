@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix blank pages, oversized icons and misplaced navigation when a WebUI host caches assets from another module or an earlier version. Packaged CSS and JavaScript filenames now include the module name and a content hash.
+- Offer a confirmed switch to Android system DNS when Tailscale reports a missing `/etc/resolv.conf`. Merge duplicate messages and explain disabled subnet routes separately. Upgrades leave DNS and routing preferences unchanged.
+- Show kernel TUN guidance in Settings. Group repeated Netlink attribute 20 parsing errors in Logs while preserving each record, error counts and copy order.
+
 ## v1.106.6-r1 (2026-12-15)
 
 - Tailscale 1.106.6 ([release notes](https://tailscale.com/changelog))

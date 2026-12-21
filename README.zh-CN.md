@@ -222,10 +222,11 @@ tools/build.sh --arch arm64        # 用最新 stable 版本打包到 dist/
 
 ## 已知限制
 
-- 内核 TUN 模式（`TS_TUN="tailscale0"`）用官方 Linux 二进制在 Android 上通常无法工作：tailscaled 的数据包标记（fwmark）和策略路由规则会和 Android 的 netd 冲突。旧模块 magisk-tailscaled 的 v2 版本用的是打过 Android 补丁的自编译版本，所以能用 TUN 模式。本模块只使用未修改的官方二进制，因此固定使用 userspace 模式；手机上的 App 需要访问 tailnet 时，请使用本地代理。
-- userspace 模式下，出口节点和子网路由只对经过本地代理的流量生效。
-- MagicDNS 不会接管系统 DNS，原因同上。
-- 官方 Linux 版 tailscaled 使用 Go 内置的 DNS 解析，而 Android 上没有 `/etc/resolv.conf`。连接控制服务器不受影响，因为 tailscaled 自带兜底解析；但通过本地代理访问 tailnet 以外的域名时，可能解析失败。
+- 默认使用 userspace 模式。出口节点和子网路由只影响本地代理流量，MagicDNS 不会接管 Android 系统 DNS。通过代理访问外部域名时，缺少 `/etc/resolv.conf` 可能导致解析失败。
+- 内核 TUN 模式（`TS_TUN="tailscale0"`）兼容性取决于设备。官方 Linux 二进制的路由规则可能与 Android 的 netd 冲突。切换网络后请检查节点和本地网关的连通性。
+- 出现 `open /etc/resolv.conf: no such file or directory` 时，可在概览确认「使用系统 DNS」，或运行 `tsctl ts set --accept-dns=false`。此操作只修改当前节点的 DNS 偏好，依赖 MagicDNS 或私有 DNS 的名称可能无法解析。如旧提示仍在，可在允许短暂断开时运行 `tsctl restart`。需要恢复时运行 `tsctl ts set --accept-dns=true`。
+- 其他节点发布了子网路由时，`--accept-routes=false` 表示本机没有接收这些路由。按需启用，先检查远端网段与当前局域网是否重叠。
+- 日志页会折叠重复的 Netlink 规则删除解析错误（属性 20、长度 8）。点击展开可查看原文与时间。计数、复制顺序和设备日志不变。模块保留官方二进制，无法修正其内部解析逻辑。
 
 ## 许可证
 

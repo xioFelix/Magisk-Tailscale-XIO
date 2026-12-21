@@ -63,7 +63,7 @@ SC_FILES=(module/scripts/tsctl module/scripts/common.sh module/scripts/update.sh
   module/service.sh module/action.sh module/uninstall.sh module/system/bin/tailscale module/system/bin/tsctl)
 if command -v shellcheck > /dev/null; then
   if out=$(cd "$ROOT" && shellcheck -s sh -x "${SC_FILES[@]}" 2>&1) &&
-    out2=$(cd "$ROOT" && shellcheck tools/build.sh tools/release.sh tools/test/run-tests.sh 2>&1); then
+    out2=$(cd "$ROOT" && shellcheck tools/build.sh tools/build-webui.sh tools/release.sh tools/test/run-tests.sh 2>&1); then
     ok "shellcheck clean"
   else
     bad "shellcheck" "$out ${out2:-}"
@@ -181,7 +181,14 @@ else
   bad "build.sh" "$out"
 fi
 ZIP=$T/dist/tailscale_xio-v1.106.4-r1.zip
-check "zip contains module.prop and webroot" sh -c "unzip -l '$ZIP' | grep -q ' module.prop$' && unzip -l '$ZIP' | grep -q 'webroot/app.js'"
+check "zip contains module.prop and WebUI entry point" unzip -t "$ZIP" module.prop webroot/index.html
+webui_html=$(unzip -p "$ZIP" webroot/index.html)
+for ext in css js; do
+  digest=$(sha256sum < "$ROOT/module/webroot/tailscale-xio.$ext")
+  asset=tailscale-xio.${digest:0:16}.$ext
+  check "zip contains $asset" unzip -t "$ZIP" "webroot/$asset"
+  check "WebUI loads $asset" grep -Fq "=\"$asset\"" <<< "$webui_html"
+done
 # Guard on the listing succeeding: without it a missing zip makes the negated
 # grep pass, and the test reports success for a build that never happened.
 check "zip has no module.prop.in" sh -c "unzip -l '$ZIP' > /dev/null 2>&1 && ! unzip -l '$ZIP' | grep -q module.prop.in"
@@ -332,7 +339,8 @@ check "recovers after the cause is gone" wait_until 40 grep -qx running "$DATA/r
 echo "== disable / enable from the root manager"
 touch "$MODDIR/disable"
 check "disable stops tailscaled" wait_until 10 sh -c "grep -qx disabled '$DATA/run/state' && ! grep -Eq '^State:[[:space:]]+[RSDT]' /proc/\$(cat '$MOCK/tailscaled.pid')/status 2>/dev/null"
-check "description shows disabled" grep -q "Module disabled" <<< "$(desc)"
+# The supervisor writes run/state before it refreshes module.prop.
+check "description shows disabled" wait_until 5 grep -q '^description=.*Module disabled' "$MODDIR/module.prop"
 rm -f "$MODDIR/disable"
 check "enable starts tailscaled again" wait_until 10 grep -qx running "$DATA/run/state"
 

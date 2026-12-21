@@ -302,6 +302,11 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 .logline.lv-mark .lvtext { color: var(--accent); font-weight: 600; }
 
 .lognote { margin: 8px 2px 0; font-size: 0.71875rem; color: var(--muted); }
+.log-group summary {
+  padding: 12px 10px; min-height: 44px; background: var(--bad-weak); color: var(--bad);
+  cursor: pointer; font-family: system-ui, sans-serif; font-weight: 600;
+}
+.log-group p { padding: 0 10px; font-family: system-ui, sans-serif; }
 
 .linkbox {
   margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: var(--accent-weak);

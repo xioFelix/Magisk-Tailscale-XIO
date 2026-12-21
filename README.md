@@ -222,10 +222,11 @@ Open `module/webroot/index.html` directly in a desktop browser to get a preview 
 
 ## Known limitations
 
-- Kernel TUN mode (`TS_TUN="tailscale0"`) generally does not work on Android with the official Linux binaries: tailscaled's fwmark and policy routing rules collide with Android's netd. magisk-tailscaled v2 used a self-built binary with Android patches, which is why it could use TUN. This module ships only the unmodified official binaries, so it is fixed to userspace mode; apps on the phone need the local proxy to reach the tailnet.
-- In userspace mode, exit nodes and subnet routes only apply to traffic that goes through the local proxy.
-- MagicDNS does not take over system DNS, for the same reason.
-- The official Linux tailscaled uses Go's built-in DNS resolver, and Android has no `/etc/resolv.conf`. Reaching the control server is unaffected because tailscaled has its own fallback resolver, but resolving domains outside the tailnet through the local proxy may fail.
+- Userspace mode is the default. Exit nodes and subnet routes apply to local proxy traffic, and MagicDNS does not take over Android system DNS. External names may fail to resolve through the proxy if `/etc/resolv.conf` is missing.
+- Kernel TUN mode (`TS_TUN="tailscale0"`) depends on the device. The official Linux binaries can install routing rules that conflict with Android's netd. Check peer and LAN gateway connectivity after changing networks.
+- For `open /etc/resolv.conf: no such file or directory`, confirm **Use system DNS** in Overview or run `tsctl ts set --accept-dns=false`. This changes the DNS preference on this node only. MagicDNS and private names may stop resolving. If a stale warning remains, run `tsctl restart` when a short interruption is acceptable. Restore the preference with `tsctl ts set --accept-dns=true`.
+- When peers offer subnets, `--accept-routes=false` means this device is ignoring those routes. Check for LAN overlap before enabling routes you need.
+- Logs group repeated Netlink rule deletion parse errors for attribute 20 of length 8. Expand to see individual records and times. Counts, copy order and on-device logs are preserved. The module ships the official binary with its original parser.
 
 ## License
 

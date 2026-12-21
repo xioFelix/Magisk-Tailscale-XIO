@@ -30,7 +30,8 @@ tmp = pathlib.Path(tempfile.mkdtemp())
 moddir = tmp / "modules" / "tailscale_xio"
 mock = tmp / "mock"
 data = tmp / "data"
-shutil.copytree(ROOT / "module", moddir)
+shutil.copytree(ROOT / "module", moddir, ignore=shutil.ignore_patterns("webroot"))
+subprocess.run(["bash", str(ROOT / "tools/build-webui.sh"), str(moddir / "webroot")], check=True)
 (moddir / "module.prop").write_text(
     (moddir / "module.prop.in").read_text()
     .replace("@VERSION@", "v1.106.4-r1").replace("@VERSION_CODE@", "2026120601")
@@ -231,6 +232,43 @@ with sync_playwright() as pw:
     page.goto((moddir / "webroot" / "index.html").as_uri())
     page.wait_for_selector(".status-title")
     expect(page.inner_text(".status-title") == "Connected", "preview mode renders (en)")
+    page.evaluate("""() => {
+        Mock.state.config.TS_TUN = 'tailscale0';
+        const missing = 'open /etc/resolv.conf: no such file or directory';
+        Mock.state.status.Health = [missing, 'Tailscale failed to fetch the DNS configuration of your device: ' + missing,
+            'Some peers are advertising routes but --accept-routes is false', 'other <issue>'];
+        return refresh();
+    }""")
+    health = page.inner_text("#tab-overview")
+    expect(health.count('/etc/resolv.conf') == 1 and 'other <issue>' in health, "DNS notices merge without hiding other issues")
+    expect('Subnet routes are off' in health, "disabled subnet routes are explained separately")
+    page.click("[data-action=system-dns]")
+    page.click("#dialog-cancel")
+    expect(page.evaluate("Mock.state.prefs.CorpDNS"), "cancelling DNS repair preserves preferences")
+    page.click("[data-action=system-dns]")
+    page.click("#dialog-ok")
+    page.wait_for_selector("#busy", state="hidden")
+    expect(page.evaluate("!S.data.prefs.CorpDNS && !S.data.prefs.RouteAll") and
+           "Tailscale DNS is off" in page.inner_text("#tab-overview"), "DNS repair changes only DNS and explains a stale warning")
+    page.click("[data-nav=settings]")
+    expect("In userspace mode" not in page.inner_text("#tab-settings") and
+           "/etc/resolv.conf" in page.inner_text("#tab-settings"), "kernel mode shows relevant DNS guidance")
+    page.click("[data-nav=logs]")
+    page.wait_for_selector("#logbar button")
+    page.evaluate("""() => {
+        const msg = 'monitor: ip rule deleted; failed to parse netlink message: invalid route message attributes: netlink: attribute 20 is not a uint8; length: 8';
+        S.logLines = [msg, msg.replace('length: 8', 'length: 4'), msg].map((m, i) => '2026/12/21 08:00:0' + i + ' ' + m);
+        paintLogs();
+    }""")
+    page.click("[data-level=err]")
+    expect(page.inner_text("[data-level=err] b") == "3" and "length: 4" in page.inner_text("#logbox") and
+           page.evaluate("S.logShown.length === 3 && S.logShown[1].endsWith('length: 4')"),
+           "grouped netlink errors preserve counts, copy order and unrelated records")
+    page.click(".log-group summary")
+    expect(page.locator(".log-group .logline:visible").count() == 2, "individual netlink errors expand")
+    page.evaluate("Mock.state.status.Health = []")
+    page.click("[data-nav=overview]")
+    page.wait_for_function("!S.loading")
     page.click("[data-action=check-update]")
     page.wait_for_selector("[data-action=apply-update]")
     # The quick update runs in a detached worker and the page polls its
@@ -279,6 +317,30 @@ with sync_playwright() as pw:
            page.evaluate("getComputedStyle(document.querySelector('#tab-overview')).animationName") == "none",
            "reduced motion disables animations and haptics")
     expect(not errors, f"preview: no page errors {errors}")
+    ctx.close()
+    # A shared WebView may return another module's assets for these common URLs.
+    ctx = browser.new_context(viewport={"width": 347, "height": 754}, device_scale_factor=3.5,
+                              is_mobile=True, has_touch=True, locale="zh-CN")
+    page = ctx.new_page()
+    page.route("**/style.css", lambda route: route.fulfill(content_type="text/css", body="nav { position: static }"))
+    page.route("**/app.js", lambda route: route.fulfill(content_type="text/javascript", body="/* another module */"))
+    page.route("**/tailscale-xio.js", lambda route: route.fulfill(content_type="text/javascript", body="/* previous build */"))
+    page.route("**/tailscale-xio.css", lambda route: route.fulfill(content_type="text/css", body="nav { position: static }"))
+    page.goto((moddir / "webroot" / "index.html").as_uri())
+    page.evaluate("""() => {
+        document.documentElement.style.setProperty('--window-inset-top', '39px');
+        document.documentElement.style.setProperty('--window-inset-bottom', '16px');
+    }""")
+    page.wait_for_selector(".status-title")
+    for tab in ("overview", "devices", "settings", "logs"):
+        page.tap(f"[data-nav={tab}]")
+        page.wait_for_selector(f"#tab-{tab} .card")
+        expect(page.evaluate("""() => {
+            const rect = selector => document.querySelector(selector).getBoundingClientRect();
+            return rect('.title').top >= 39 && rect('nav').bottom === innerHeight &&
+                rect('nav .active').bottom <= innerHeight - 16 &&
+                document.documentElement.scrollWidth <= innerWidth;
+        }"""), f"shared WebView: {tab} fits between system bars")
     ctx.close()
     # Stress translations, enlarged text, long unbroken labels and short viewports.
     for locale, width, height, size in [("zh-CN", 320, 640, 24), ("en-US", 360, 740, 24),
