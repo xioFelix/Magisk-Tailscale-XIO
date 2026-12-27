@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+## v1.106.6-r3 (2026-12-27)
+
+- Tailscale 1.106.6 ([release notes](https://tailscale.com/changelog))
 - Show which daemon settings are active and which require a restart, including changes made from a terminal. Keep unsaved form edits across tab switches and warn before exposing a proxy or deleting node data on uninstall.
 - Filter devices by availability or exit node capability. Search by OS, name or address and expand a device to copy its hostname, MagicDNS name or individual IP addresses.
 - Search logs by message and timestamp, copy matching records with their original times, and preview a limited diagnostic report with `tsctl doctor --summary`. Adjust the log rotation threshold without restarting.
