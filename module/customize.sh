@@ -45,24 +45,28 @@ ui_print "- $(t '架构' 'Architecture'): $ARCH"
 
 # --- Data directory and settings -----------------------------------------------
 ensure_dirs || abort "! Could not prepare the module data directory"
-if [ ! -f "$CONF_FILE" ]; then
-  cp -f "$MODPATH/defaults/settings.conf" "$CONF_FILE" || abort "! Could not install the default settings"
-  ui_print "- $(t '已创建默认配置' 'Created default settings'): $CONF_FILE"
-else
-  # Keep the user's values; add settings introduced by newer versions.
-  added=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    case $line in [A-Z]*=*) ;; *) continue ;; esac
-    key=${line%%=*}
-    if ! grep -q "^$key=" "$CONF_FILE"; then
-      printf '%s\n' "$line" >> "$CONF_FILE"
-      added=$((added + 1))
-    fi
-  done < "$MODPATH/defaults/settings.conf"
+# Share the lock with tsctl. Stage the entire file before replacing it, even
+# when the last line of a hand-edited settings.conf has no terminating LF.
+install_settings() (
+  local defaults="$MODPATH/defaults/settings.conf" stage
+  exec 5>> "$CONF_DIR/settings.lock" || return 1
+  flock 5 || return 1
+  if [ ! -e "$CONF_FILE" ]; then
+    copy_checked "$defaults" "$CONF_FILE" || return 1
+    ui_print "- $(t '已创建默认配置' 'Created default settings'): $CONF_FILE"
+    return
+  fi
+  [ -f "$CONF_FILE" ] && [ -s "$defaults" ] || return 1
+  stage=$(mktemp "$CONF_DIR/settings.XXXXXX") || return 1
+  trap 'rm -f "$stage"' EXIT
+  awk -F= '
+    FILENAME == ARGV[1] { print; seen[$1] = 1; next }
+    /^[A-Z][A-Z0-9_]*=/ && !seen[$1] { print }
+  ' "$CONF_FILE" "$defaults" > "$stage" && [ -s "$stage" ] &&
+    chmod 0600 "$stage" && mv -f "$stage" "$CONF_FILE" || return 1
   ui_print "- $(t '保留现有配置' 'Kept existing settings')"
-  [ "$added" -gt 0 ] && ui_print "  $(t "新增设置项" "New settings added"): $added"
-fi
-chmod 0600 "$CONF_FILE"
+)
+install_settings || abort "! $(t '无法安全写入模块配置' 'Could not safely write the module settings')"
 
 # --- Migration from the old module ---------------------------------------------
 stage_migration || abort "! $(t '无法安全暂存迁移。请检查旧状态文件和待移除标记。' 'Could not stage migration. Check the legacy state file and any pending removal.')"

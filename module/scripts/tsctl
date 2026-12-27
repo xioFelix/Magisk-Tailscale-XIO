@@ -102,7 +102,8 @@ Module
   migrate prepare       prepare the next reboot to use XIO
   migrate restore       restore the legacy boot behavior, then reboot
   webui                 open the WebUI (WebUI X / KsuWebUIStandalone)
-  doctor                print diagnostics for bug reports
+  doctor                detailed local diagnostics, including logs and netcheck
+  doctor --summary      shareable summary without logs, addresses or names
   version               print module and tailscale versions
 EOF
 }
@@ -153,7 +154,7 @@ sv_start_child() {
     set +f
   fi
 
-  log_info "starting: tailscaled $*${host:+ (hostname $host)}"
+  log_info "starting: tailscaled mode=$TS_TUN port=$TS_PORT socks5=$TS_SOCKS5 http=$TS_HTTP_PROXY"
   printf '\n===== %s tsctl: starting tailscaled =====\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$TSD_LOG"
   (
     cd "$STATE_DIR" || exit 1
@@ -168,6 +169,7 @@ sv_start_child() {
   ) >> "$TSD_LOG" 2>&1 8>&- &
   TSD_PID=$!
   STARTED_AT=$(now)
+  save_runtime_config "$TSD_PID" || log_warn "could not record daemon configuration"
   echo "$TSD_PID" > "$RUN_DIR/tailscaled.pid"
   echo "$STARTED_AT" > "$RUN_DIR/tailscaled.started"
   echo "$RESTARTS" > "$RUN_DIR/restarts"
@@ -190,7 +192,7 @@ sv_stop_child() {
   fi
   wait "$TSD_PID" 2> /dev/null
   TSD_PID=
-  rm -f "$RUN_DIR/tailscaled.pid" "$RUN_DIR/tailscaled.started"
+  rm -f "$RUN_DIR/tailscaled.pid" "$RUN_DIR/tailscaled.started" "$RUNTIME_CONFIG"
 }
 
 sv_shutdown() {
@@ -237,7 +239,7 @@ cmd_supervise() {
         log_warn "tailscaled exited with code $rc after ${lived}s"
         echo "code $rc after ${lived}s at $(date '+%Y-%m-%d %H:%M:%S')" > "$RUN_DIR/last_exit"
         TSD_PID=
-        rm -f "$RUN_DIR/tailscaled.pid" "$RUN_DIR/tailscaled.started"
+        rm -f "$RUN_DIR/tailscaled.pid" "$RUN_DIR/tailscaled.started" "$RUNTIME_CONFIG"
         if [ "$lived" -lt 60 ]; then
           FAILS=$((FAILS + 1))
           NEXT_START=$(($(now) + BACKOFF))
@@ -269,12 +271,16 @@ cmd_supervise() {
         update_description running
       fi
     fi
-    if [ $((TICK % 360)) -eq 0 ]; then
-      rotate_file "$TSCTL_LOG" "$LOG_MAX_KB"
-      rotate_file "$TSD_LOG" "$LOG_MAX_KB" copytruncate
+    if [ $((TICK % 6)) -eq 0 ]; then
+      # Re-read just the rotation limit without changing launch settings.
+      (
+        config_load LOG_MAX_KB
+        rotate_file "$TSCTL_LOG" "$LOG_MAX_KB"
+        rotate_file "$TSD_LOG" "$LOG_MAX_KB" copytruncate
+      )
     fi
 
-    sleep "$POLL_INTERVAL" &
+    sleep "$POLL_INTERVAL" 8>&- &
     SLEEP_PID=$!
     wait "$SLEEP_PID"
     SLEEP_PID=
@@ -287,6 +293,9 @@ cmd_supervise() {
 
 cmd_boot() {
   [ -z "$(supervisor_pid)" ] || return 0
+  # The operation lock excludes active installs. No interrupted install
+  # relies on staging files for recovery, only the selected backup.
+  rm -f "$BIN_DIR/.tailscale.new" "$BIN_DIR/.tailscaled.new" "$RUN_DIR"/authkey.* "$RUN_DIR/login.out"
   config_load
   if migration_pending; then
     update_description migration-pending
@@ -301,7 +310,7 @@ cmd_boot() {
     cmd_stop > /dev/null || return 1
   fi
   rm -f "$RUN_DIR/state" "$RUN_DIR/supervisor.pid" "$RUN_DIR/tailscaled.pid" \
-    "$RUN_DIR/tailscaled.started" "$RUN_DIR/login.pid" "$RUN_DIR/update.pid" "$SOCKET"
+    "$RUN_DIR/tailscaled.started" "$RUN_DIR/login.pid" "$RUN_DIR/update.pid" "$RUNTIME_CONFIG" "$SOCKET"
   rm -rf "${TMP_DIR:?}"/*
   rotate_file "$TSCTL_LOG" "$LOG_MAX_KB"
   rotate_file "$TSD_LOG" "$LOG_MAX_KB" copytruncate
@@ -335,6 +344,10 @@ cmd_start() {
     return 1
   fi
   if [ -z "$(supervisor_pid)" ]; then
+    if has_tailscaled; then
+      echo "tailscaled is running without its supervisor. Use 'tsctl restart' to restore supervision." >&2
+      return 1
+    fi
     log_info "start requested"
     run_self_detached __supervise
   fi
@@ -366,7 +379,7 @@ cmd_stop() {
       wait_for 5 pid_gone "$tp" || return 1
     fi
   fi
-  rm -f "$RUN_DIR/supervisor.pid" "$RUN_DIR/tailscaled.pid"
+  rm -f "$RUN_DIR/supervisor.pid" "$RUN_DIR/tailscaled.pid" "$RUN_DIR/tailscaled.started" "$RUNTIME_CONFIG"
   config_load
   update_description stopped
   echo "stopped"
@@ -387,17 +400,20 @@ login_json() {
   printf '{"state":%s,"authUrl":%s,"message":%s}\n' "$(json_str "$1")" "$(json_str "$2")" "$(json_str "$3")"
 }
 
-login_authkey() {
+login_authkey() (
   local key="$1" json="$2" kf out rc
   if ! printf '%s' "$key" | grep -Eq '^tskey-[A-Za-z0-9_-]{8,}$'; then
     [ "$json" = 1 ] && login_json "" "" "invalid auth key"
     echo "tsctl: invalid auth key" >&2
     return 2
   fi
-  kf=$RUN_DIR/authkey.$$
-  (umask 077 && printf '%s' "$key" > "$kf")
+  kf=$(mktemp "$RUN_DIR/authkey.XXXXXX") || return 1
+  trap 'rm -f "$kf"' EXIT
+  trap 'exit 1' HUP INT TERM
+  printf '%s' "$key" > "$kf" || return 1
   out=$(timeout 90 "$TAILSCALE" --socket="$SOCKET" login --auth-key="file:$kf" --timeout=60s 2>&1)
   rc=$?
+  rm -f "$kf"
   if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q 'non-default'; then
     # `tailscale login` wants every customised pref restated. Start the backend
     # with just the auth key instead, which keeps all existing prefs.
@@ -406,7 +422,6 @@ login_authkey() {
     rc=$?
     [ $rc -eq 0 ] && { wait_for 30 is_backend_running; rc=$?; }
   fi
-  rm -f "$kf"
   log_info "login: auth key login finished with code $rc"
   if [ "$json" = 1 ]; then
     login_json "$(backend_state)" "" "$(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
@@ -414,7 +429,7 @@ login_authkey() {
     printf '%s\n' "$out"
   fi
   return $rc
-}
+)
 
 is_backend_running() { [ "$(backend_state)" = Running ]; }
 
@@ -486,11 +501,11 @@ cmd_login() {
 }
 
 cmd_status() {
-  config_load
   if [ "$1" = --json ]; then
     cmd_webui_state
     return
   fi
+  config_load
   local st tp started up ip4 ip6 name bs latest restarts
   st=$(daemon_state)
   tp=$(tailscaled_pid)
@@ -517,9 +532,15 @@ cmd_status() {
     [ -f "$RUN_DIR/last_exit" ] && printf '  %-10s %s\n' last-exit "$(cat "$RUN_DIR/last_exit")"
   fi
   printf '  %-10s %s%s\n' tailscale "$(ts_bin_version)" "${latest:+ (control reports $latest available)}"
-  if [ "$TS_SOCKS5" = 1 ]; then printf '  %-10s %s\n' socks5 "$TS_SOCKS5_ADDR"; fi
-  if [ "$TS_HTTP_PROXY" = 1 ]; then printf '  %-10s %s\n' http-proxy "$TS_HTTP_PROXY_ADDR"; fi
-  printf '  %-10s %s\n' mode "$TS_TUN" data "$DATA_DIR"
+  if read_runtime_config "$tp"; then
+    [ -z "$LIVE_SOCKS" ] || printf '  %-10s %s\n' socks5 "$LIVE_SOCKS"
+    [ -z "$LIVE_HTTP" ] || printf '  %-10s %s\n' http-proxy "$LIVE_HTTP"
+    [ -z "$PENDING_KEYS" ] || printf '  %-10s %s\n' pending "$PENDING_KEYS (tsctl restart)"
+    printf '  %-10s %s\n' mode "$LIVE_TUN"
+  else
+    printf '  %-10s %s\n' configured "$TS_TUN"
+  fi
+  printf '  %-10s %s\n' data "$DATA_DIR"
 }
 
 # ---------------------------------------------------------------------------
@@ -533,10 +554,18 @@ cmd_webui_state() {
   sp=$(supervisor_pid)
   local last_update=null
   [ ! -s "$UPDATE_RESULT" ] || last_update=$(json_or_null "$(cat "$UPDATE_RESULT")")
+  # A worker can disappear before the swap, leaving no recovery marker and
+  # no result for a newly opened WebUI. Reuse the status command's verdict.
+  if [ "$last_update" = null ] && [ -s "$UPDATE_STATE" ] && ! update_running; then
+    case $(lazy_update && update_status_json) in
+      *'"phase":"interrupted"'* | *'"phase":"failed"'*)
+        last_update='{"ok":false,"interrupted":true}' ;;
+    esac
+  fi
   status=null prefs=null upd=null
   if [ -n "$tp" ]; then
-    status=$(json_or_null "$(ts_cli status --json 2> /dev/null)")
-    prefs=$(json_or_null "$(ts_cli debug prefs 2> /dev/null)")
+    status=$(json_or_null "$(TS_CLI_TIMEOUT=6 ts_cli status --json 2> /dev/null)")
+    prefs=$(json_or_null "$(TS_CLI_TIMEOUT=6 ts_cli debug prefs 2> /dev/null)")
   fi
   [ -f "$RUN_DIR/update.json" ] && upd=$(json_or_null "$(cat "$RUN_DIR/update.json")")
   started=$(read_pidfile "$RUN_DIR/tailscaled.started")
@@ -549,10 +578,11 @@ cmd_webui_state() {
     "$MODID" "$(json_str "$(prop_get version "$prop")")" "$(json_num "$(prop_get versionCode "$prop")")" \
     "$(json_str "$(ts_bin_version)")" "$(json_str "$bkv")" "$(root_impl)" \
     "$(json_str "$MODDIR")" "$(json_str "$DATA_DIR")" "$(json_str "$SOCKET")"
-  printf '"daemon":{"state":"%s","pid":%s,"supervisorPid":%s,"startedAt":%s,"restarts":%s,"lastExit":%s,"now":%s},' \
-    "$(daemon_state)" "$(json_num "$tp")" "$(json_num "$sp")" "$(json_num "$started")" \
-    "$(json_num "${restarts:-0}")" "$(json_str "$last_exit")" "$(now)"
-  printf '"config":%s,"status":%s,"prefs":%s,"update":%s,"lastUpdate":%s}\n' "$(config_json)" "$status" "$prefs" "$upd" "$last_update"
+  printf '"daemon":{"state":%s,"pid":%s,"supervisorPid":%s,"startedAt":%s,"restarts":%s,"lastExit":%s,"now":%s,"runtime":%s},' \
+    "$(json_str "$(daemon_state)")" "$(json_num "$tp")" "$(json_num "$sp")" "$(json_num "$started")" \
+    "$(json_num "${restarts:-0}")" "$(json_str "$last_exit")" "$(now)" "$(runtime_json "$tp")"
+  printf '"config":%s,"updateProxyInvalid":%s,"status":%s,"prefs":%s,"update":%s,"lastUpdate":%s}\n' \
+    "$(config_json)" "$(json_bool "$UPDATE_PROXY_INVALID")" "$status" "$prefs" "$upd" "$last_update"
 }
 
 # ---------------------------------------------------------------------------
@@ -566,7 +596,7 @@ restart_needed_key() {
 cmd_config() {
   local sub="${1:-list}" k v needs_restart=0
   [ $# -gt 0 ] && shift
-  ensure_dirs
+  ensure_dirs || die "could not prepare the module data directory"
   config_load
   case $sub in
     list)
@@ -583,11 +613,14 @@ cmd_config() {
       while [ $# -ge 2 ]; do
         log_info "config: $1 set"
         restart_needed_key "$1" && needs_restart=1
+        if [ "$1" = UPDATE_PROXY ] && [ "$UPDATE_PROXY_INVALID" = 1 ]; then
+          rm -f "$RUN_DIR/update.json"
+        fi
         shift 2
       done
       config_load
       update_description
-      if [ $needs_restart = 1 ]; then
+      if [ "$needs_restart" = 1 ] && read_runtime_config "$(tailscaled_pid)" && [ -n "$PENDING_KEYS" ]; then
         echo "saved; run 'tsctl restart' to apply"
       else
         echo "saved"
@@ -602,9 +635,10 @@ cmd_logs() {
   local which="${1:-tailscaled}" n="${2:-200}" f
   case $which in
     clear)
-      : > "$TSD_LOG"
-      : > "$TSCTL_LOG"
-      rm -f "$TSD_LOG.1" "$TSCTL_LOG.1"
+      if ! ensure_dirs || ! : > "$TSD_LOG" || ! : > "$TSCTL_LOG" ||
+        ! rm -f "$TSD_LOG.1" "$TSCTL_LOG.1" "$RUN_DIR/login.out"; then
+        die "could not clear all logs"
+      fi
       echo "logs cleared"
       return ;;
     tailscaled) f=$TSD_LOG ;;
@@ -647,7 +681,48 @@ cmd_webui() {
   return 1
 }
 
+# Only fixed categories, validated version numbers and setting names may
+# appear here. Do not derive this output by trying to redact the full doctor.
+doctor_summary() {
+  local tp state bs=unknown v code abi mode=unknown pending=unknown
+  local socks=unknown http=unknown
+  config_load
+  tp=$(tailscaled_pid)
+  state=$(daemon_state)
+  case $state in
+    stopped | disabled | updating | starting | running | backoff | crashloop | conflict | unsupervised | migration-pending | recovery-required) ;;
+    *) state=unknown ;;
+  esac
+  if [ -n "$tp" ]; then
+    bs=$(TS_CLI_TIMEOUT=5 backend_state)
+    case $bs in Running | NeedsLogin | NeedsMachineAuth | Stopped | NoState | Starting) ;; *) bs=unknown ;; esac
+  fi
+  if read_runtime_config "$tp"; then
+    if [ "$LIVE_TUN" = userspace-networking ]; then mode=userspace; else mode=kernel; fi
+    if [ -n "$LIVE_SOCKS" ]; then socks=on; else socks=off; fi
+    if [ -n "$LIVE_HTTP" ]; then http=on; else http=off; fi
+    pending=${PENDING_KEYS:-none}
+  fi
+  v=$(ts_bin_version)
+  is_version "$v" || v=unknown
+  code=$(prop_get versionCode "$MODDIR/module.prop")
+  is_uint "$code" || code=unknown
+  abi=$(cat "$BIN_DIR/ARCH" 2>/dev/null)
+  case $abi in arm64 | arm | x64 | x86) ;; *) abi=unknown ;; esac
+  echo "Tailscale XIO · build $code · Tailscale $v"
+  echo "root=$(root_impl) arch=$abi track=$UPDATE_TRACK"
+  echo "daemon=$state backend=$bs"
+  echo "mode=$mode socks5=$socks http=$http"
+  echo "pending=$pending"
+  echo "backup=$(active_backup >/dev/null && echo yes || echo no) recovery=$([ -f "$UPDATE_PENDING" ] && echo yes || echo no)"
+}
+
 cmd_doctor() {
+  case $1 in
+    --summary) doctor_summary; return ;;
+    '') ;;
+    *) die "usage: tsctl doctor [--summary]" ;;
+  esac
   config_load
   local tp sp
   tp=$(tailscaled_pid)
@@ -714,20 +789,26 @@ main() {
     ts | tailscale) exec "$TAILSCALE" --socket="$SOCKET" "$@" ;;
     config) cmd_config "$@" ;;
     logs | log) cmd_logs "$@" ;;
-    update) ensure_dirs; lazy_update; cmd_update "$@" ;;
+    update) ensure_dirs || die "could not prepare the module data directory"; lazy_update; cmd_update "$@" ;;
     rollback)
       lazy_update
-      case " $* " in
-        *" --detach "*) update_start_worker rollback ;;
-        *) with_operation_lock cmd_rollback "$@" ;;
-      esac ;;
+      local option detach=0
+      for option do
+        case $option in
+          --detach) detach=1 ;;
+          --json) ;;
+          *) die "usage: tsctl rollback [--json] [--detach]" ;;
+        esac
+      done
+      if [ "$detach" = 1 ]; then update_start_worker rollback
+      else with_operation_lock cmd_rollback "$@"; fi ;;
     migrate)
       # shellcheck source=module/scripts/migration.sh
       . "$SCRIPT_DIR/migration.sh"
       case ${1:-status} in status) cmd_migrate "$@" ;; *) with_operation_lock cmd_migrate "$@" ;; esac ;;
     webui) cmd_webui || { echo "No WebUI app found. Install WebUI X or KsuWebUIStandalone." >&2; exit 1; } ;;
     webui-state) cmd_webui_state ;;
-    doctor) cmd_doctor ;;
+    doctor) cmd_doctor "$@" ;;
     version) cmd_version ;;
     desc) config_load; update_description ;;
     boot) with_operation_lock cmd_boot ;;

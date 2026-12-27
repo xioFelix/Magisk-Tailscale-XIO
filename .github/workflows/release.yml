@@ -72,7 +72,9 @@ jobs:
 
       - name: Test
         if: steps.plan.outputs.release == 'true'
-        run: sudo -E env "PATH=$PATH" bash tools/test/run-tests.sh
+        run: |
+          bash tools/test/release-tests.sh
+          sudo -E env "PATH=$PATH" bash tools/test/run-tests.sh
 
       - name: Build
         if: steps.plan.outputs.release == 'true'
@@ -82,7 +84,8 @@ jobs:
           VERSION: ${{ steps.plan.outputs.version }}
           VERSION_CODE: ${{ steps.plan.outputs.version_code }}
           UPDATE_JSON_URL: ${{ vars.UPDATE_JSON_URL }}
-        run: bash tools/build.sh --ts-version "$TS_VERSION" --version "$VERSION" --version-code "$VERSION_CODE" --arch "${{ vars.BUILD_ARCHES || 'arm64' }}" --cache-dir .cache/tarballs
+          ARCHES: ${{ vars.BUILD_ARCHES || 'arm64' }}
+        run: bash tools/build.sh --ts-version "$TS_VERSION" --version "$VERSION" --version-code "$VERSION_CODE" --arch "$ARCHES" --cache-dir .cache/tarballs
 
       - name: Publish
         if: steps.plan.outputs.release == 'true'
@@ -96,12 +99,14 @@ jobs:
         run: |
           set -euo pipefail
           prefix=${ZIP_URL_PREFIX:-https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION}
+          artifacts=("dist/$ZIP_NAME" "dist/$ZIP_NAME.sha256")
+          (cd dist && sha256sum --check "$ZIP_NAME.sha256")
           bash tools/release.sh finalize "$VERSION" "$VERSION_CODE" "$TS_VERSION" "${prefix%/}/$ZIP_NAME"
           bash tools/release.sh notes "$VERSION" > "$RUNNER_TEMP/notes.md"
           if gh release view "$VERSION" > /dev/null 2>&1; then
-            gh release upload "$VERSION" dist/* --clobber
+            gh release upload "$VERSION" "${artifacts[@]}" --clobber
           else
-            gh release create "$VERSION" dist/* --title "Tailscale XIO $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release create "$VERSION" "${artifacts[@]}" --title "Tailscale XIO $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

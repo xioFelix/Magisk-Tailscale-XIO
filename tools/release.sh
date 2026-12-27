@@ -28,14 +28,26 @@ BRANCH=${RELEASE_BRANCH:-main}
 
 die() { echo "release: $*" >&2; exit 1; }
 out() { if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "$1" >> "$GITHUB_OUTPUT"; fi; echo "$1"; }
-is_ver() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+is_ver() { [[ $1 =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]]; }
+
+older_than() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, left, "[.]"); split(b, right, "[.]")
+    for (i=1; i<=3; i++) {
+      if (left[i]+0 < right[i]+0) exit 0
+      if (left[i]+0 > right[i]+0) exit 1
+    }
+    exit 1
+  }'
+}
 
 latest_tailscale() {
   local v
-  v=$(curl -fsSL --retry 3 "$PKGS/stable/?mode=json&os=linux" | jq -r '.TarballsVersion // empty') || true
+  local args=(-q -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 45 --retry 3)
+  v=$(curl "${args[@]}" "$PKGS/stable/?mode=json&os=linux" | jq -r '.TarballsVersion // empty') || true
   if ! is_ver "$v"; then
     # Fallback: the newest GitHub release tag of tailscale/tailscale.
-    v=$(curl -fsSL --retry 3 https://api.github.com/repos/tailscale/tailscale/releases/latest | jq -r '.tag_name // empty' | sed 's/^v//') || true
+    v=$(curl "${args[@]}" https://api.github.com/repos/tailscale/tailscale/releases/latest | jq -r '.tag_name // empty' | sed 's/^v//') || true
   fi
   is_ver "$v" || die "could not determine the latest Tailscale version"
   echo "$v"
@@ -52,18 +64,36 @@ cmd_plan() {
   if [ -f "$UPDATE_JSON" ]; then
     prev_version=$(jq -r '.version // "none"' "$UPDATE_JSON")
     prev_code=$(jq -r '.versionCode // 0 | tonumber' "$UPDATE_JSON")
-    if [[ $prev_version =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$ ]]; then
+    [[ $prev_code =~ ^[0-9]{1,10}$ && $prev_code -lt 2147483647 ]] || die "invalid or exhausted versionCode"
+    if [[ $prev_version =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-r([1-9][0-9]{0,8})$ ]]; then
       prev_ts=${BASH_REMATCH[1]}
       prev_rev=${BASH_REMATCH[2]}
+    elif [ "$prev_version" != none ]; then
+      die "unrecognized previous version in update.json"
     fi
   fi
 
+  # A lagging metadata server must not trigger a downgrade. Explicit pins
+  # still work, but must not reuse a tag from an older release.
+  if [[ -z $pin && -n $prev_ts ]] && older_than "$target" "$prev_ts"; then
+    echo "release: ignoring stale stable metadata ($target), keeping $prev_ts" >&2
+    target=$prev_ts
+  fi
   if [ "$target" != "$prev_ts" ]; then
     rev=1 release=true
   elif [ "$force" = true ]; then
     rev=$((prev_rev + 1)) release=true
   else
     rev=$prev_rev release=false
+  fi
+  if [[ $release == true && -f $CHANGELOG ]]; then
+    rev=$(awk -v prefix="v$target-r" -v next_rev="$rev" '
+      $1 == "##" && index($2, prefix) == 1 {
+        r=substr($2,length(prefix)+1)
+        if (r ~ /^[0-9]+$/ && r+0 >= next_rev) next_rev=r+1
+      }
+      END {print next_rev}
+    ' "$CHANGELOG")
   fi
 
   today=$(date -u +%Y%m%d)
@@ -82,20 +112,32 @@ cmd_plan() {
   out "previous=$prev_version"
 }
 
-cmd_finalize() {
-  local version="$1" code="$2" ts="$3" zip_url="$4" date tmp
-  [[ $version =~ ^v[0-9.]+-r[0-9]+$ ]] || die "bad version '$version'"
-  [[ $code =~ ^[0-9]+$ ]] || die "bad versionCode '$code'"
+cmd_finalize() (
+  local version="$1" code="$2" ts="$3" zip_url="$4" date stage previous
+  [[ $version =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-r[1-9][0-9]*$ && ${BASH_REMATCH[1]} == "$ts" ]] ||
+    die "module version '$version' does not match Tailscale '$ts'"
+  [[ $code =~ ^[1-9][0-9]{0,9}$ && $code -le 2147483647 ]] || die "bad versionCode '$code'"
+  [[ $zip_url =~ ^https://[^[:space:]]+$ ]] || die "expected an HTTPS zip URL"
   is_ver "$ts" || die "bad Tailscale version '$ts'"
   date=$(date -u +%Y-%m-%d)
+  stage=$(mktemp -d "$ROOT/.release.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
 
   jq -n --arg v "$version" --argjson c "$code" --arg z "$zip_url" \
     --arg cl "https://raw.githubusercontent.com/$REPO/$BRANCH/CHANGELOG.md" \
-    '{version: $v, versionCode: $c, zipUrl: $z, changelog: $cl}' > "$UPDATE_JSON"
+    '{version: $v, versionCode: $c, zipUrl: $z, changelog: $cl}' > "$stage/update.json"
+  if [[ -f $UPDATE_JSON ]]; then
+    previous=$(jq -r '.versionCode // 0 | tonumber' "$UPDATE_JSON")
+    if ! cmp -s "$stage/update.json" "$UPDATE_JSON" && [ "$previous" -ge "$code" ]; then
+      die "versionCode must increase"
+    fi
+  fi
 
-  [ -f "$CHANGELOG" ] || printf '# Changelog\n' > "$CHANGELOG"
-  grep -q "^## $version " "$CHANGELOG" && return 0
-  tmp=$(mktemp)
+  if [ -f "$CHANGELOG" ]; then cp "$CHANGELOG" "$stage/source"; else printf '# Changelog\n' > "$stage/source"; fi
+  if awk -v v="$version" '$1=="##" && $2==v { found=1 } END { exit !found }' "$stage/source"; then
+    mv -f "$stage/update.json" "$UPDATE_JSON"
+    return 0
+  fi
   # Notes collected under "## Unreleased" become this release's section (with
   # the Tailscale version on top) and an empty "## Unreleased" stays in place.
   awk -v head="## $version ($date)" -v ts="- Tailscale $ts ([release notes](https://tailscale.com/changelog))" '
@@ -106,9 +148,10 @@ cmd_finalize() {
     skip && /^[[:space:]]*$/ { skip = 0; next }
     { skip = 0; if (/^## / && last != "") emit(""); emit($0) }
     END { if (!inserted) { if (last != "") emit(""); release_head() } }
-  ' "$CHANGELOG" > "$tmp"
-  mv "$tmp" "$CHANGELOG"
-}
+  ' "$stage/source" > "$stage/CHANGELOG.md"
+  mv -f "$stage/CHANGELOG.md" "$CHANGELOG"
+  mv -f "$stage/update.json" "$UPDATE_JSON"
+)
 
 cmd_notes() {
   local version="$1"

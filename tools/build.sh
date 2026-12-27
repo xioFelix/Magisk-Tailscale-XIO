@@ -8,8 +8,9 @@
 #                  [--update-json URL]
 #
 # Every downloaded tarball is checked against the .sha256 published next to
-# it. --tarball-dir uses local tarballs instead (still checksummed when a
-# .sha256 file is present), which is how the offline tests build. --cache-dir
+# it. --tarball-dir expects local tarballs and their .sha256 files. For a
+# fully offline build supply tailscale_VERSION.LICENSE too, unless the
+# archive already contains LICENSE. --cache-dir
 # keeps tarballs between CI runs: what is already there is reused, only the
 # missing ones are downloaded.
 #
@@ -50,7 +51,7 @@ done
 
 fetch() {
   local url=$1 output=$2
-  local args=(-fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --speed-limit 1024 --speed-time 25 -o "$output")
+  local args=(-q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --speed-limit 1024 --speed-time 25 -o "$output")
   curl "${args[@]}" "$url" && return 0
   [[ $url == https://pkgs.tailscale.com/* ]] || return 1
   echo "Primary download failed. Trying dl.tailscale.com" >&2
@@ -58,7 +59,10 @@ fetch() {
 }
 
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+OUTPUT_STAGE=
+trap 'rm -rf "$WORK"; if [[ -n $OUTPUT_STAGE ]]; then rm -rf "$OUTPUT_STAGE"; fi' EXIT
+[[ $ARCHES =~ ^(arm64|arm|x64|x86)(,(arm64|arm|x64|x86))*$ ]] || die "use --arch arm64[,arm,x64,x86]"
+case $TRACK in stable | unstable) ;; *) die "bad track: '$TRACK'" ;; esac
 if [ -z "$TS_VERSION" ]; then
   fetch "$PKGS/$TRACK/?mode=json&os=linux" "$WORK/release.json"
   TS_VERSION=$(jq -r .TarballsVersion "$WORK/release.json")
@@ -67,10 +71,10 @@ fi
 : "${VERSION:=v$TS_VERSION-dev}"
 : "${VERSION_CODE:=$(date -u +%Y%m%d)00}"
 [[ $VERSION =~ ^v[0-9A-Za-z.+-]+$ ]] || die "bad module version: '$VERSION'"
-if [[ ! $VERSION_CODE =~ ^[0-9]{1,10}$ ]] || [ "$VERSION_CODE" -gt 2147483647 ]; then
+if [[ ! $VERSION_CODE =~ ^[1-9][0-9]{0,9}$ ]] || [ "$VERSION_CODE" -gt 2147483647 ]; then
   die "bad versionCode: '$VERSION_CODE'"
 fi
-[[ $UPDATE_JSON =~ ^https://[^[:space:]|]+$ ]] || die "bad update JSON URL: '$UPDATE_JSON'"
+[[ $UPDATE_JSON =~ ^https://[^[:space:]|]+$ && $UPDATE_JSON != *\\* ]] || die "bad update JSON URL"
 
 # Magisk's $ARCH names -> Tailscale tarball suffixes.
 ts_arch() {
@@ -96,20 +100,22 @@ for f in META-INF/com/google/android/{update-binary,updater-script} action.sh cu
   cp "$ROOT/module/$f" "$STAGE/$f"
 done
 bash "$ROOT/tools/build-webui.sh" "$STAGE/webroot"
+escaped_url=$(printf '%s' "$UPDATE_JSON" | sed 's/&/\\\&/g')
 sed -e "s|@VERSION@|$VERSION|" -e "s|@VERSION_CODE@|$VERSION_CODE|" \
-  -e "s|@DESCRIPTION@|$DESCRIPTION|" -e "s|@UPDATE_JSON@|$UPDATE_JSON|" \
+  -e "s|@DESCRIPTION@|$DESCRIPTION|" -e "s|@UPDATE_JSON@|$escaped_url|" \
   "$ROOT/module/module.prop.in" > "$STAGE/module.prop"
 printf '%s\n' "$DESCRIPTION" > "$STAGE/description.txt"
 
 IFS=, read -r -a arch_list <<< "$ARCHES"
 for a in "${arch_list[@]}"; do
+  [ ! -d "$STAGE/bin/$a" ] || die "duplicate arch '$a'"
   t=$(ts_arch "$a")
   name=tailscale_${TS_VERSION}_$t
   tgz=$WORK/$name.tgz
   cache_download=0
   if [ -n "$TARBALL_DIR" ]; then
     cp "$TARBALL_DIR/$name.tgz" "$tgz" || die "missing $TARBALL_DIR/$name.tgz"
-    [ -f "$TARBALL_DIR/$name.tgz.sha256" ] && cp "$TARBALL_DIR/$name.tgz.sha256" "$tgz.sha256"
+    cp "$TARBALL_DIR/$name.tgz.sha256" "$tgz.sha256" || die "missing checksum for $name.tgz"
   elif [ -n "$CACHE_DIR" ] && [ -f "$CACHE_DIR/$name.tgz" ] && [ -f "$CACHE_DIR/$name.tgz.sha256" ]; then
     echo "--> cached $name.tgz"
     cp "$CACHE_DIR/$name.tgz" "$tgz"
@@ -120,22 +126,21 @@ for a in "${arch_list[@]}"; do
     fetch "$PKGS/$TRACK/$name.tgz.sha256" "$tgz.sha256" || die "checksum download failed"
     cache_download=1
   fi
-  if [ -f "$tgz.sha256" ]; then
-    want=$(awk '{ print $1; exit }' "$tgz.sha256")
-    got=$(sha256sum "$tgz" | awk '{ print $1 }')
-    [ "$want" = "$got" ] || die "checksum mismatch for $name.tgz (want $want, got $got)"
-    if [ "$cache_download" = 1 ] && [ -n "$CACHE_DIR" ]; then
-      cp "$tgz" "$CACHE_DIR/$name.tgz"
-      cp "$tgz.sha256" "$CACHE_DIR/$name.tgz.sha256"
-    fi
-    echo "    sha256 ok: $got"
-  elif [ -z "$TARBALL_DIR" ]; then
-    die "no checksum for $name.tgz"
+  want=$(awk '{ print $1; exit }' "$tgz.sha256")
+  got=$(sha256sum "$tgz" | awk '{ print $1 }')
+  [ "$want" = "$got" ] || die "checksum mismatch for $name.tgz (want $want, got $got)"
+  if [ "$cache_download" = 1 ] && [ -n "$CACHE_DIR" ]; then
+    cp "$tgz" "$CACHE_DIR/$name.tgz"
+    cp "$tgz.sha256" "$CACHE_DIR/$name.tgz.sha256"
   fi
-  tar -xzf "$tgz" -C "$WORK"
+  echo "    sha256 ok: $got"
+  tar -xzf "$tgz" -C "$WORK" "$name/tailscale" "$name/tailscaled"
+  if [ "$a" = "${arch_list[0]}" ]; then
+    tar -xzf "$tgz" -C "$WORK" "$name/LICENSE" 2>/dev/null || true
+  fi
   mkdir -p "$STAGE/bin/$a"
   for b in tailscale tailscaled; do
-    [ -f "$WORK/$name/$b" ] || die "$name.tgz has no $b"
+    [[ -f "$WORK/$name/$b" && -s "$WORK/$name/$b" && ! -L "$WORK/$name/$b" ]] || die "$name.tgz has no regular $b"
     install -m 0755 "$WORK/$name/$b" "$STAGE/bin/$a/$b"
   done
   if command -v file > /dev/null; then
@@ -146,13 +151,21 @@ done
 # Licenses: this module's, and Tailscale's for the bundled binaries.
 mkdir -p "$STAGE/licenses"
 cp "$ROOT/LICENSE" "$STAGE/LICENSE"
-if [ -f "$WORK/tailscale_${TS_VERSION}_$(ts_arch "${arch_list[0]}")/LICENSE" ]; then
-  cp "$WORK/tailscale_${TS_VERSION}_$(ts_arch "${arch_list[0]}")/LICENSE" "$STAGE/licenses/tailscale-LICENSE"
-elif ! fetch "https://raw.githubusercontent.com/tailscale/tailscale/v$TS_VERSION/LICENSE" "$STAGE/licenses/tailscale-LICENSE"; then
-  [ -n "$TARBALL_DIR" ] || die "could not fetch Tailscale's LICENSE"
-  echo "    (offline build: Tailscale LICENSE not bundled)"
-  rm -f "$STAGE/licenses/tailscale-LICENSE"
+license_file="$WORK/tailscale_${TS_VERSION}_$(ts_arch "${arch_list[0]}")/LICENSE"
+license_name="tailscale_$TS_VERSION.LICENSE"
+license_dest="$STAGE/licenses/tailscale-LICENSE"
+if [[ -s "$license_file" && ! -L "$license_file" ]]; then
+  cp "$license_file" "$license_dest"
+elif [[ -n $TARBALL_DIR && -s "$TARBALL_DIR/$license_name" ]]; then
+  cp "$TARBALL_DIR/$license_name" "$license_dest"
+elif [[ -n $CACHE_DIR && -s "$CACHE_DIR/$license_name" ]]; then
+  cp "$CACHE_DIR/$license_name" "$license_dest"
+else
+  fetch "https://raw.githubusercontent.com/tailscale/tailscale/v$TS_VERSION/LICENSE" "$license_dest" ||
+    die "could not fetch Tailscale's LICENSE; provide $license_name next to the tarballs"
+  if [ -n "$CACHE_DIR" ]; then cp "$license_dest" "$CACHE_DIR/$license_name"; fi
 fi
+[ -s "$license_dest" ] || die "empty Tailscale LICENSE"
 
 # Sanity checks: LF line endings in every text file, required files present.
 if grep -rIl $'\r' "$STAGE" --exclude-dir=bin > /dev/null 2>&1; then
@@ -164,6 +177,7 @@ for f in module.prop customize.sh service.sh action.sh uninstall.sh scripts/tsct
 done
 
 # Reproducible archive: fixed timestamps, sorted entries, no extra attributes.
+export COPYFILE_DISABLE=1
 EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2> /dev/null || date +%s)}
 find "$STAGE" -type d -exec chmod 0755 {} +
 find "$STAGE" -type f -exec chmod 0644 {} +
@@ -174,9 +188,10 @@ TOUCH_DATE=$(date -u -d "@$EPOCH" +%Y%m%d%H%M.%S 2> /dev/null ||
 TZ=UTC find "$STAGE" -exec touch -h -t "$TOUCH_DATE" {} +
 
 ZIP_NAME=tailscale_xio-$VERSION.zip
-rm -f "$OUT/$ZIP_NAME"
-(cd "$STAGE" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | TZ=UTC zip -q -X -9 -@ "$OUT/$ZIP_NAME")
-(cd "$OUT" && sha256sum "$ZIP_NAME" > "$ZIP_NAME.sha256")
+OUTPUT_STAGE=$(mktemp -d "$OUT/.tsx.XXXXXX")
+(cd "$STAGE" && find . -type f | LC_ALL=C sort | sed 's|^\./||' | TZ=UTC zip -q -X -9 -@ "$OUTPUT_STAGE/$ZIP_NAME")
+(cd "$OUTPUT_STAGE" && unzip -tq "$ZIP_NAME" >/dev/null && sha256sum "$ZIP_NAME" > "$ZIP_NAME.sha256")
+mv -f "$OUTPUT_STAGE/$ZIP_NAME" "$OUTPUT_STAGE/$ZIP_NAME.sha256" "$OUT/"
 
 echo "==> $OUT/$ZIP_NAME ($(du -h "$OUT/$ZIP_NAME" | cut -f1))"
 cat "$OUT/$ZIP_NAME.sha256"

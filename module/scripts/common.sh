@@ -34,6 +34,7 @@ UPDATE_PENDING=$BACKUP_DIR/update-pending
 UPDATE_PID=$RUN_DIR/update.pid
 UPDATE_STATE=$RUN_DIR/update.state
 UPDATE_RESULT=$RUN_DIR/update.result
+RUNTIME_CONFIG=$RUN_DIR/daemon.conf
 
 BIN_DIR=$MODDIR/bin
 TAILSCALE=$BIN_DIR/tailscale
@@ -156,7 +157,7 @@ active_backup() {
 # Logging
 # ---------------------------------------------------------------------------
 
-file_size() { wc -c < "$1" 2>/dev/null || echo 0; }
+file_size() { stat -c %s "$1" 2>/dev/null || echo 0; }
 
 # rotate_file FILE MAX_KB [copytruncate]
 # tailscaled keeps its log open with O_APPEND, so that file is copied and
@@ -203,6 +204,7 @@ config_defaults() {
   UPDATE_TRACK=stable
   UPDATE_MIRRORS=https://dl.tailscale.com
   UPDATE_PROXY=
+  UPDATE_PROXY_INVALID=0
   STATUS_IN_DESCRIPTION=1
   KEEP_DATA_ON_UNINSTALL=1
   LOG_MAX_KB=1024
@@ -214,12 +216,23 @@ is_uint() {
   [ ${#1} -le 12 ]
 }
 
+valid_port() {
+  case $1 in '' | *[!0-9]* | 0?*) return 1 ;; esac
+  [ "${#1}" -le 5 ] && [ "$1" -le 65535 ]
+}
+
 valid_listen_addr() {
-  local host="${1%:*}" port="${1##*:}"
+  local host="${1%:*}" port="${1##*:}" octet IFS=.
   [ "$host" != "$1" ] || return 1
-  is_uint "$port" && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+  valid_port "$port" && [ "$port" -ge 1 ] || return 1
   case $host in localhost | 0.0.0.0 | '[::1]' | '[::]') return 0 ;; esac
-  printf '%s' "$host" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+  case $host in '' | .* | *. | *..* | *[!0-9.]*) return 1 ;; esac
+  # shellcheck disable=SC2086 # split the four decimal octets on dots
+  set -- $host
+  [ "$#" = 4 ] || return 1
+  for octet do
+    valid_port "$octet" && [ "$octet" -le 255 ] || return 1
+  done
 }
 
 # No credentials, queries, fragments or shell metacharacters. Mirrors are
@@ -237,25 +250,27 @@ valid_update_endpoint() {
   if [ "$mode" = proxy ]; then
     case $authority in */* | *: | *:*:*) return 1 ;; *:*) ;; *) return 1 ;; esac
   else
-    case /$authority/ in */../* | */./* | *///*) return 1 ;; esac
+    case ${authority%/}/ in */../* | */./* | *//* | *.tgz/) return 1 ;; esac
     authority=${authority%%/*}
   fi
   host=${authority%%:*}
   case $host in '' | [.-]* | *[.-] | *..* | *[!a-zA-Z0-9.-]*) return 1 ;; esac
   if [ "$authority" != "$host" ]; then
     port=${authority#*:}
-    is_uint "$port" && [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    valid_port "$port" && [ "$port" -ge 1 ] || return 1
   fi
   return 0
 }
 
 valid_mirrors() {
-  local rest="$1" item count=0
+  local rest="$1" item count=0 seen=,https://pkgs.tailscale.com,
   case $rest in '') return 0 ;; ,* | *, | *,,*) return 1 ;; esac
   while [ -n "$rest" ]; do
     item=${rest%%,*}
     count=$((count + 1))
     [ "$count" -le 3 ] && valid_update_endpoint "$item" mirror || return 1
+    case $seen in *,"${item%/}",*) return 1 ;; esac
+    seen=$seen${item%/},
     [ "$rest" != "$item" ] || break
     rest=${rest#*,}
   done
@@ -264,12 +279,15 @@ valid_mirrors() {
 
 config_valid() {
   local k="$1" v="$2"
+  # grep evaluates each line separately. All settings must fit on one line.
+  case $v in *'
+'*) return 1 ;; esac
   case $k in
     TS_TUN)
       [ "$v" = userspace-networking ] && return 0
       # A kernel interface name (IFNAMSIZ is 16 including the NUL).
       printf '%s' "$v" | grep -Eq '^[a-z][a-z0-9_]{0,14}$' ;;
-    TS_PORT) is_uint "$v" && [ "$v" -le 65535 ] ;;
+    TS_PORT) valid_port "$v" ;;
     TS_SOCKS5 | TS_HTTP_PROXY | TS_NO_LOGS | STATUS_IN_DESCRIPTION | KEEP_DATA_ON_UNINSTALL)
       case $v in 0 | 1) return 0 ;; *) return 1 ;; esac ;;
     TS_SOCKS5_ADDR | TS_HTTP_PROXY_ADDR) valid_listen_addr "$v" ;;
@@ -278,12 +296,14 @@ config_valid() {
     UPDATE_MIRRORS) valid_mirrors "$v" ;;
     UPDATE_PROXY) [ -z "$v" ] || valid_update_endpoint "$v" proxy ;;
     UPDATE_TRACK) case $v in stable | unstable) return 0 ;; *) return 1 ;; esac ;;
-    LOG_MAX_KB) is_uint "$v" && [ "$v" -ge 64 ] && [ "$v" -le 102400 ] ;;
+    LOG_MAX_KB) case $v in 0*) return 1 ;; esac
+      is_uint "$v" && [ "$v" -ge 64 ] && [ "$v" -le 102400 ] ;;
     *) return 1 ;;
   esac
 }
 
 is_config_key() {
+  case $1 in '' | *[!A-Z0-9_]*) return 1 ;; esac
   case " $CONFIG_KEYS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
@@ -303,8 +323,18 @@ config_load() { # [ONLY_KEY] resets defaults, then reads matching settings
       *) val=${val%%[ 	]*} ;;
     esac
     is_config_key "$key" || continue
+    # A broken or incomplete proxy address must never turn an update into a
+    # direct request. An explicit, valid save replaces all copies of this key.
+    if [ "$key" = UPDATE_PROXY ]; then
+      case ${line#*=} in
+        \"*\"* | \'*\'* | '') ;;
+        \"* | \'* | ' '* | '	'*) UPDATE_PROXY_INVALID=1; continue ;;
+      esac
+    fi
     if config_valid "$key" "$val"; then
       eval "$key=\$val"
+    elif [ "$key" = UPDATE_PROXY ]; then
+      UPDATE_PROXY_INVALID=1
     else
       log_warn "config: ignoring invalid value for $key"
     fi
@@ -354,6 +384,69 @@ config_json() {
   printf '}'
 }
 
+# Save what this specific daemon was launched with. No WebUI session flag or
+# file timestamp can detect edits made from a terminal, or changes reverted
+# before a restart. Never duplicate the contents of advanced flags here.
+runtime_value() {
+  # Only called with keys from CONFIG_KEYS. Avoid a subshell per field on
+  # every status poll. The caller scopes this variable with local.
+  eval "runtime_field=\$$1"
+  if [ "$1" = TS_EXTRA_ARGS ] && [ -n "$runtime_field" ]; then
+    runtime_field=$(printf '%s' "$runtime_field" | sha256sum)
+    runtime_field=${runtime_field%% *}
+  fi
+}
+
+save_runtime_config() {
+  local key runtime_field lines="pid=$1"
+  for key in $CONFIG_KEYS; do
+    case $key in TS_*) ;; *) continue ;; esac
+    runtime_value "$key"
+    lines="$lines
+$key=$runtime_field"
+  done
+  write_atomic "$RUNTIME_CONFIG" "$lines"
+}
+
+# The caller has already loaded the saved configuration. Return unknown for
+# older supervisors, a stopped service, or a snapshot from a different PID.
+read_runtime_config() {
+  local line key val runtime_field
+  LIVE_TUN='' LIVE_SOCKS='' LIVE_HTTP='' PENDING_KEYS=''
+  [ -n "$1" ] && [ -s "$RUNTIME_CONFIG" ] || return 1
+  {
+    IFS= read -r line && [ "$line" = "pid=$1" ] || return 1
+    for key in $CONFIG_KEYS; do
+      case $key in TS_*) ;; *) continue ;; esac
+      IFS= read -r line && [ "${line%%=*}" = "$key" ] || return 1
+      val=${line#*=}
+      case $key in
+        TS_TUN) LIVE_TUN=$val ;;
+        TS_SOCKS5) LIVE_SOCKS=$val ;;
+        TS_HTTP_PROXY) LIVE_HTTP=$val ;;
+        TS_SOCKS5_ADDR) if [ "$LIVE_SOCKS" = 1 ]; then LIVE_SOCKS=$val; else LIVE_SOCKS=; fi ;;
+        TS_HTTP_PROXY_ADDR) if [ "$LIVE_HTTP" = 1 ]; then LIVE_HTTP=$val; else LIVE_HTTP=; fi ;;
+      esac
+      runtime_value "$key"
+      if [ "$val" != "$runtime_field" ]; then
+        PENDING_KEYS="${PENDING_KEYS:+$PENDING_KEYS }$key"
+      fi
+    done
+  } < "$RUNTIME_CONFIG"
+}
+
+runtime_json() {
+  local key sep=''
+  read_runtime_config "$1" || { printf null; return; }
+  printf '{"mode":%s,"socks5":%s,"httpProxy":%s,"pending":[' \
+    "$(json_str "$LIVE_TUN")" "$(json_str "$LIVE_SOCKS")" "$(json_str "$LIVE_HTTP")"
+  for key in $PENDING_KEYS; do
+    printf '%s"%s"' "$sep" "$key"
+    sep=,
+  done
+  printf ']}'
+}
+
 # ---------------------------------------------------------------------------
 # JSON / text helpers
 # ---------------------------------------------------------------------------
@@ -365,14 +458,21 @@ json_str() {
 
 json_bool() { if [ "$1" = 1 ]; then printf true; else printf false; fi; }
 
-json_num() { if is_uint "$1"; then printf '%s' "$1"; else printf null; fi; }
+json_num() {
+  is_uint "$1" || { printf null; return; }
+  local n="$1"
+  while [ "${n#0}" != "$n" ]; do n=${n#0}; done
+  printf '%s' "${n:-0}"
+}
 
 # Prints "null" when the input does not look like a JSON object.
 json_or_null() {
-  case $1 in '{'*) printf '%s' "$1" ;; *) printf null ;; esac
+  case $1 in '{'*'}') printf '%s' "$1" ;; *) printf null ;; esac
 }
 
-is_json_object() { [ -s "$1" ] && [ "$(head -c 1 "$1" 2>/dev/null)" = '{' ]; }
+is_json_object() {
+  [ -s "$1" ] && [ "$(json_or_null "$(cat "$1")")" != null ]
+}
 
 # Collapses arbitrary text onto one line so that it stays a single log record
 # and a single JSON string. curl and tailscaled both produce multi-line output.
@@ -380,7 +480,10 @@ single_line() {
   printf '%s' "$1" | tr '\n\r\t' '   ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//' | cut -c 1-300
 }
 
-is_version() { printf '%s' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; }
+is_version() {
+  case $1 in '' | *[!0-9.]*) return 1 ;; esac
+  printf '%s' "$1" | grep -Eq '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$'
+}
 
 # ver_gt A B: true when version A is newer than B (numeric x.y.z).
 ver_gt() {
@@ -402,7 +505,8 @@ prop_get() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n 1; }
 # True for a live (non-zombie) process. Uses only shell builtins.
 pid_alive() {
   local p="$1" k v
-  [ -n "$p" ] && [ -r "/proc/$p/status" ] || return 1
+  case $p in '' | 0* | *[!0-9]*) return 1 ;; esac
+  [ -r "/proc/$p/status" ] || return 1
   while read -r k v _; do
     if [ "$k" = "State:" ]; then
       [ "$v" != Z ] && [ "$v" != X ]
@@ -413,7 +517,7 @@ pid_alive() {
 }
 
 pid_cmdline_has() {
-  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -qF -- "$2"
+  tr '\0' '\n' 2>/dev/null < "/proc/$1/cmdline" | grep -qxF -- "$2"
 }
 
 read_pidfile() {
@@ -431,14 +535,14 @@ tailscaled_pid() {
 supervisor_pid() {
   local p
   p=$(read_pidfile "$RUN_DIR/supervisor.pid")
-  pid_alive "$p" && pid_cmdline_has "$p" "__supervise" && echo "$p"
+  pid_alive "$p" && pid_cmdline_has "$p" "$MODDIR/scripts/tsctl" && pid_cmdline_has "$p" "__supervise" && echo "$p"
 }
 
 # True while a quick update (or a rollback) is running in the detached worker.
 update_running() {
   local p
   p=$(read_pidfile "$UPDATE_PID")
-  [ -n "$p" ] && pid_alive "$p" && pid_cmdline_has "$p" "__update-worker"
+  pid_alive "$p" && pid_cmdline_has "$p" "$MODDIR/scripts/tsctl" && pid_cmdline_has "$p" "__update-worker"
 }
 
 # Another tailscaled (for example the old module's) would fight ours over the
@@ -517,14 +621,14 @@ ts_cli() {
 ts_bin_version() {
   local cache="$RUN_DIR/ts_version" m cm cv v
   [ -x "$TAILSCALE" ] || return 0
-  m=$(stat -c %Y "$TAILSCALE" 2>/dev/null)
+  m=$(stat -c '%i:%s:%Y' "$TAILSCALE" 2>/dev/null)
   if [ -f "$cache" ]; then
     read -r cm cv < "$cache"
     [ -n "$m" ] && [ "$cm" = "$m" ] && [ -n "$cv" ] && { echo "$cv"; return 0; }
   fi
   v=$(timeout 10 "$TAILSCALE" version 2>/dev/null | head -n 1)
   [ -n "$v" ] || return 0
-  [ -d "$RUN_DIR" ] && echo "$m $v" > "$cache" 2>/dev/null
+  [ -d "$RUN_DIR" ] && write_atomic "$cache" "$m $v" 2>/dev/null
   echo "$v"
 }
 
@@ -547,8 +651,11 @@ daemon_state() {
   if module_inactive; then echo disabled; return; fi
   if migration_pending; then echo migration-pending; return; fi
   if update_running; then echo updating; return; fi
-  if [ -f "$UPDATE_PENDING" ] && [ -z "$(supervisor_pid)" ]; then echo recovery-required; return; fi
-  if [ -z "$(supervisor_pid)" ]; then echo stopped; return; fi
+  if [ -f "$UPDATE_PENDING" ]; then echo recovery-required; return; fi
+  if [ -z "$(supervisor_pid)" ]; then
+    if [ -n "$(tailscaled_pid)" ]; then echo unsupervised; else echo stopped; fi
+    return
+  fi
   local s=''
   [ -f "$RUN_DIR/state" ] && read -r s < "$RUN_DIR/state"
   echo "${s:-starting}"
@@ -573,6 +680,7 @@ status_text() {
     updating) echo "⬆️ $(t '正在更新 Tailscale' 'Updating Tailscale')" ;;
     backoff) echo "⚠️ $(t 'tailscaled 已退出，正在重试' 'tailscaled exited, retrying')" ;;
     crashloop) echo "❌ $(t 'tailscaled 反复崩溃，请查看日志' 'tailscaled keeps crashing, check the logs')" ;;
+    unsupervised) echo "⚠️ $(t '守护进程失去监控，请重启服务' 'Supervisor missing; restart the service')" ;;
     conflict) echo "⚠️ $(t '检测到其他 tailscaled 进程（旧模块？），已暂停' 'Another tailscaled is running (old module?), paused')" ;;
     migration-pending) echo "⏸️ $(t '旧模块仍在使用，等待迁移' 'Legacy module is still in use; migration is pending')" ;;
     recovery-required) echo "⚠️ $(t '快更中断，请运行 tsctl rollback' 'Quick update interrupted; run tsctl rollback')" ;;

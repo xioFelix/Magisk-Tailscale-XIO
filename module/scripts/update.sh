@@ -24,6 +24,7 @@ UPDATE_CACHE=$RUN_DIR/update.json
 DL_TRIES=${TSX_DL_TRIES:-3}
 DL_ERR=
 UPDATE_TRANSFER=$RUN_DIR/update.transfer
+INVALID_PROXY_MSG="invalid saved update proxy; correct or clear UPDATE_PROXY before downloading"
 
 # Match the ABI selected during installation, including 32-bit Android
 # userspace on a 64-bit kernel. Older installations have no ARCH file.
@@ -118,17 +119,32 @@ dl() { # URL OUT SOURCE TRIES [HAS_NEXT]
   return 1
 }
 
+# A captive portal or a stale CDN error page can return HTTP 200. Treat it
+# like a failed request so the other official source still gets a chance.
+metadata_dl() { # BASE RELATIVE_PATH OUT SOURCE TRIES
+  dl "$1/$2" "$3" "$4" "$5" || return 1
+  case $2 in
+    *.sha256)
+      awk 'NR==1 { ok=(length($1)==64 && $1 ~ /^[0-9a-f]+$/) } END {exit !ok}' "$3" && return 0
+      DL_ERR="invalid official checksum" ;;
+    *)
+      is_version "$(release_version "$3")" && return 0
+      DL_ERR="invalid release list" ;;
+  esac
+  return 1
+}
+
 # Only these two hosts may provide the release list and trust digest. The
 # primary gets one attempt before failover; keep checks within the bridge budget.
 official_dl() { # RELATIVE_PATH OUT
   local path="$1" out="$2"
   if [ -z "$PKGS_ALT" ] || [ "$DL_TRIES" -le 1 ]; then
-    dl "$PKGS_BASE/$path" "$out" primary "$DL_TRIES"
+    metadata_dl "$PKGS_BASE" "$path" "$out" primary "$DL_TRIES"
     return
   fi
-  dl "$PKGS_BASE/$path" "$out" primary 1 && return 0
+  metadata_dl "$PKGS_BASE" "$path" "$out" primary 1 && return 0
   log_warn "update: primary metadata request failed ($DL_ERR), trying alternate"
-  dl "$PKGS_ALT/$path" "$out" alternate "$((DL_TRIES - 1))"
+  metadata_dl "$PKGS_ALT" "$path" "$out" alternate "$((DL_TRIES - 1))"
 }
 
 # Each mirror gets a fresh file. Never append bytes from a different source,
@@ -214,21 +230,24 @@ UPDATE_WORKER=0
 
 update_progress() { # PHASE [VERSION]
   [ "$UPDATE_WORKER" = 1 ] || return 0
+  local finished=null
   [ -n "$UPDATE_SINCE" ] || UPDATE_SINCE=$(now)
-  write_atomic "$UPDATE_STATE" "$(printf '{"phase":"%s","version":%s,"since":%s,"pid":%s}' \
-    "$1" "$(json_str "${2:-}")" "$UPDATE_SINCE" "$$")"
+  case $1 in done | failed) finished=$(now) ;; esac
+  write_atomic "$UPDATE_STATE" "$(printf '{"phase":"%s","version":%s,"since":%s,"pid":%s,"finished":%s}' \
+    "$1" "$(json_str "${2:-}")" "$UPDATE_SINCE" "$$" "$finished")"
 }
 
 # What the WebUI polls: is the worker alive, what is it doing, and how did the
 # last run end.
 update_status_json() {
-  local phase='' ver='' since='' elapsed=null result=null running=false transfer=null state
+  local phase='' ver='' since='' elapsed=null result=null running=false transfer=null state finished=''
   update_running && running=true
   state=$(cat "$UPDATE_STATE" 2> /dev/null)
   if [ -n "$state" ]; then
     phase=$(printf '%s' "$state" | sed -n 's/.*"phase":"\([a-z]*\)".*/\1/p')
     ver=$(printf '%s' "$state" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')
     since=$(printf '%s' "$state" | sed -n 's/.*"since":\([0-9][0-9]*\).*/\1/p')
+    finished=$(printf '%s' "$state" | sed -n 's/.*"finished":\([0-9][0-9]*\).*/\1/p')
   fi
   if [ "$running" = true ] && [ "$phase" = download ]; then transfer=$(download_json); fi
   [ ! -s "$UPDATE_RESULT" ] || result=$(json_or_null "$(cat "$UPDATE_RESULT")")
@@ -236,10 +255,15 @@ update_status_json() {
   if [ "$running" = false ] && [ -n "$phase" ]; then
     case $phase in done | failed | interrupted) ;; *) phase=interrupted ;; esac
   fi
-  if is_uint "$since"; then
-    elapsed=$(($(now) - since))
-  else
-    since=null
+  since=$(json_num "$since")
+  finished=$(json_num "$finished")
+  if [ "$since" != null ]; then
+    if [ "$finished" != null ]; then
+      elapsed=$((finished - since))
+    elif [ "$running" = true ]; then
+      elapsed=$(($(now) - since))
+    fi
+    [ "$elapsed" = null ] || [ "$elapsed" -ge 0 ] || elapsed=0
   fi
   printf '{"running":%s,"phase":"%s","version":%s,"since":%s,"elapsed":%s,"download":%s,"result":%s}\n' \
     "$running" "$phase" "$(json_str "$ver")" "$since" "$elapsed" "$transfer" "$result"
@@ -296,7 +320,14 @@ cmd_update_worker() { # TASK [VERSION]
     update_result 1 false "${detail:-worker exited without a result}" > "$out"
     ok=0
   fi
-  mv -f "$out" "$UPDATE_RESULT"
+  if ! mv -f "$out" "$UPDATE_RESULT"; then
+    log_err "update: cannot record the worker result"
+    update_progress failed "$ver"
+    return 1
+  fi
+  if [ -z "$ver" ] && [ "$ok" = 1 ]; then
+    ver=$(ts_bin_version)
+  fi
   if [ "$ok" = 1 ]; then
     update_progress "done" "$ver"
   else
@@ -380,7 +411,9 @@ update_check() {
   local json="$1" cur latest err=''
   config_load
   cur=$(ts_bin_version)
-  if ! pick_downloader; then
+  if [ "$UPDATE_PROXY_INVALID" = 1 ]; then
+    err=$INVALID_PROXY_MSG
+  elif ! pick_downloader; then
     err="trusted system curl is unavailable; install the Release ZIP through your root manager"
   elif latest_version; then
     latest=$LATEST_VERSION
@@ -437,13 +470,30 @@ health_hint() {
   printf 'backend %s' "${bs:-unreachable}"
 }
 
-install_binaries() { # SRC_DIR - atomic per file; a running binary may be replaced
+clear_staged_binaries() { rm -f "$BIN_DIR/.tailscale.new" "$BIN_DIR/.tailscaled.new"; }
+
+# Stage and verify *both* files on the target filesystem while the current
+# node is still running. A full filesystem or broken backup must not require
+# shutting down a healthy daemon in order to find out.
+stage_binaries() { # SRC_DIR VERSION
   local f
+  clear_staged_binaries || return 1
   for f in tailscale tailscaled; do
-    cp -f "$1/$f" "$BIN_DIR/.$f.new" && chmod 0755 "$BIN_DIR/.$f.new" || return 1
+    if ! copy_checked "$1/$f" "$BIN_DIR/.$f.new" || ! chmod 0755 "$BIN_DIR/.$f.new"; then
+      clear_staged_binaries
+      return 1
+    fi
     chown 0:0 "$BIN_DIR/.$f.new" 2> /dev/null
     chcon u:object_r:system_file:s0 "$BIN_DIR/.$f.new" 2> /dev/null
   done
+  if [ "$(timeout 10 "$BIN_DIR/.tailscale.new" version 2> /dev/null | head -n 1)" != "$2" ] ||
+    [ "$(timeout 10 "$BIN_DIR/.tailscaled.new" --version 2> /dev/null | head -n 1)" != "$2" ]; then
+    clear_staged_binaries
+    return 1
+  fi
+}
+
+commit_binaries() {
   rm -f "$RUN_DIR/ts_version"
   mv -f "$BIN_DIR/.tailscale.new" "$TAILSCALE" && mv -f "$BIN_DIR/.tailscaled.new" "$TAILSCALED"
 }
@@ -528,8 +578,11 @@ restore_update_state() {
   fi
 }
 
-restore_backup() { # backup version mode restore_state
-  cmd_stop > /dev/null && install_binaries "$1" || return 1
+restore_staged_backup() { # backup version mode restore_state
+  if ! cmd_stop > /dev/null || ! commit_binaries; then
+    clear_staged_binaries
+    return 1
+  fi
   if [ "$4" = state ]; then
     restore_update_state "$1" || return 1
   fi
@@ -544,6 +597,7 @@ update_apply() ( # [VERSION] json
     return 1
   fi
   config_load
+  [ "$UPDATE_PROXY_INVALID" = 0 ] || { update_result "$json" false "$INVALID_PROXY_MSG"; return 1; }
   arch=$(ts_arch) || { update_result "$json" false "unsupported installed architecture"; return 1; }
   cur=$(ts_bin_version)
   is_version "$cur" || { update_result "$json" false "could not read the installed version"; return 1; }
@@ -551,6 +605,10 @@ update_apply() ( # [VERSION] json
   if [ -z "$want" ]; then
     latest_version || { update_result "$json" false "release list: $DL_ERR"; return 1; }
     want=$LATEST_VERSION
+    if ver_gt "$cur" "$want"; then
+      update_result "$json" true "keeping $cur (newer than $UPDATE_TRACK $want)"
+      return
+    fi
   fi
   is_version "$want" || { update_result "$json" false "bad version: $want"; return 1; }
   if [ "$want" = "$cur" ]; then
@@ -560,7 +618,7 @@ update_apply() ( # [VERSION] json
 
   work=$(mktemp -d "$TMP_DIR/update.XXXXXX") ||
     { update_result "$json" false "could not stage the download"; return 1; }
-  trap 'rm -rf "$work"' EXIT
+  trap 'rm -rf "$work"; clear_staged_binaries' EXIT
   name=tailscale_${want}_${arch}
   tgz=$work/$name.tgz
   log_info "update: $cur -> $want ($arch) over verified HTTPS"
@@ -586,17 +644,22 @@ update_apply() ( # [VERSION] json
     update_result "$json" false "could not unpack both binaries; check free storage and the archive"
     return 1
   fi
-  if ! chmod 0755 "$src/tailscale" "$src/tailscaled" ||
-    [ "$(timeout 10 "$src/tailscale" version 2> /dev/null | head -n 1)" != "$want" ] ||
-    [ "$(timeout 10 "$src/tailscaled" --version 2> /dev/null | head -n 1)" != "$want" ]; then
-    update_result "$json" false "new binaries do not report the expected version $want"
+  rm -f "$tgz"
+  if ! stage_binaries "$src" "$want"; then
+    update_result "$json" false "could not stage and verify both binaries for $want; check free storage and architecture"
     return 1
   fi
+  rm -rf "$src"
 
   previous=$(active_backup) || previous=
   update_progress backup "$want"
   backup=$(save_backup "$cur") || { update_result "$json" false "could not back up the installed binaries"; return 1; }
   mode=$(running_mode)
+  if migration_pending || module_inactive; then
+    discard_generated_backup "$backup"
+    update_result "$json" false "module disabled or migration pending; installed version unchanged"
+    return 1
+  fi
   if ! cmd_stop > /dev/null; then
     discard_generated_backup "$backup"
     update_result "$json" false "could not stop the existing daemon"
@@ -615,7 +678,7 @@ update_apply() ( # [VERSION] json
 
   update_progress install "$want"
   local reason="could not install binaries"
-  if install_binaries "$src"; then
+  if commit_binaries; then
     update_progress restart "$want"
     if start_and_check "$want" "$mode" && rm -f "$UPDATE_PENDING"; then
       discard_generated_backup "$previous"
@@ -630,7 +693,7 @@ update_apply() ( # [VERSION] json
 
   log_err "update: $want $reason, restoring $cur"
   update_progress restore "$cur"
-  if restore_backup "$backup" "$cur" "$mode" state; then
+  if stage_binaries "$backup" "$cur" && restore_staged_backup "$backup" "$cur" "$mode" state; then
     if select_backup "$previous"; then discard_generated_backup "$backup"; fi
     write_update_cache "$cur" "$want" "update to $want failed: $reason; restored and verified $cur"
     update_result "$json" false "update to $want failed: $reason; restored and verified $cur"
@@ -647,13 +710,18 @@ cmd_update() {
     case $a in
       --json) json=1 ;;
       --detach) detach=1 ;;
-      *) ver=$a ;;
+      *) [ -z "$ver" ] || die "update: expected a single version or proxy"; ver=$a ;;
     esac
   done
+  case $sub in
+    check | status) [ -z "$ver" ] || die "update: unexpected argument for $sub" ;;
+  esac
+  [ "$detach" = 0 ] || [ "$sub" = apply ] || die "update: only apply runs in the background"
   case $sub in
     check) update_check $json ;;
     test-proxy) proxy_probe "$ver" ;;
     apply)
+      [ -z "$ver" ] || is_version "$ver" || { update_result "$json" false "bad version"; return 1; }
       if [ "$detach" = 1 ]; then
         update_start_worker apply "$ver"
       else
@@ -668,6 +736,10 @@ cmd_rollback() {
   local json=0 bk cur mode dir restore=binaries
   [ "$1" = --json ] && json=1
   config_load
+  if migration_pending || module_inactive; then
+    update_result "$json" false "enable XIO and finish the staged migration before rollback"
+    return 1
+  fi
   dir=$(active_backup)
   if [ -z "$dir" ] || [ ! -s "$dir/tailscale" ] || [ ! -s "$dir/tailscaled" ]; then
     update_result "$json" false "no backup to roll back to"
@@ -684,11 +756,22 @@ cmd_rollback() {
     esac
   else
     mode=$(running_mode)
-    write_atomic "$UPDATE_PENDING" "$mode $restore" ||
-      { update_result "$json" false "could not record the rollback"; return 1; }
   fi
   update_progress restore "$bk"
-  if ! restore_backup "$dir" "$bk" "$mode" "$restore"; then
+  if [ "$restore" = state ] && [ ! -f "$dir/state-absent" ] && [ ! -s "$dir/tailscaled.state" ]; then
+    update_result "$json" false "backup state is missing; installed version unchanged"
+    return 1
+  fi
+  if ! stage_binaries "$dir" "$bk"; then
+    update_result "$json" false "could not stage and verify the backup for $bk; installed version unchanged"
+    return 1
+  fi
+  if [ ! -f "$UPDATE_PENDING" ] && ! write_atomic "$UPDATE_PENDING" "$mode $restore"; then
+    clear_staged_binaries
+    update_result "$json" false "could not record the rollback"
+    return 1
+  fi
+  if ! restore_staged_backup "$dir" "$bk" "$mode" "$restore"; then
     update_result "$json" false "rollback did not become healthy ($(health_hint)); backup retained"
     return 1
   fi

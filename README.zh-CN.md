@@ -18,6 +18,16 @@
   <a href="docs/images/proxy-zh.png"><img src="docs/images/proxy-zh.png" width="264" alt="官方备用镜像和代理连接失败提示，建议检查地址、端口及代理服务"></a>
 </p>
 
+<details>
+<summary>查看测试版中的设备筛选、日志搜索和诊断摘要</summary>
+
+<p align="center">
+  <a href="docs/images/devices-zh.png"><img src="docs/images/devices-zh.png" width="252" alt="筛选可作出口节点的设备，展开查看 IPv4、IPv6 和 MagicDNS 名称"></a>
+  <a href="docs/images/logs-zh.png"><img src="docs/images/logs-zh.png" width="252" alt="深色模式下按 DNS 关键词搜索日志并统计警告和错误"></a>
+  <a href="docs/images/summary-zh.png"><img src="docs/images/summary-zh.png" width="252" alt="复制前预览不含原始日志、地址和账号的诊断摘要"></a>
+</p>
+</details>
+
 截图和动图均使用演示数据，设备名、账号、IP 地址、MagicDNS 名称和代理地址均已打码。
 
 ## 功能
@@ -66,20 +76,28 @@ su -c '/system/bin/sh /data/adb/modules/tailscale_xio/scripts/tsctl migrate rest
 - **KernelSU / APatch**：在模块列表里点本模块的 WebUI。
 - **Magisk**：安装 WebUI 宿主后，从宿主的模块列表打开本模块，也可以点 Magisk 模块卡片的「操作」。 [WebUI X](https://github.com/MMRLApp/WebUI-X-Portable/releases) · [KsuWebUIStandalone](https://github.com/5ec1cff/KsuWebUIStandalone/releases)
 
+| 页面 | 常用操作 |
+| --- | --- |
+| 概览 | 查看本次启动所用的模式、代理地址和运行时间。点「其他设备」进入列表。读取失败时会标记旧数据并暂停修改，可点「重试」重新读取 |
+| 设备 | 按在线、离线或出口节点筛选其他设备，也可以搜索设备名、IP、系统或 MagicDNS。点设备名展开详情，点地址复制 IPv4、IPv6 或完整域名 |
+| 设置 | 文本框需要单独保存，切换标签页会保留当前页面的草稿。点「放弃草稿」可还原未保存的输入。开关和下拉选项会直接提交。离开概览时会清空未提交的 Auth Key |
+| 日志 | 每次读取所选来源最近 600 行。关键词和级别可以组合筛选。复制保留匹配记录的原始时间和多行内容。确认清空会同时删除两个来源、上一轮日志和登录输出，不受筛选限制 |
+
 ## 命令行
 
 ```sh
-su -c tsctl status          # 状态
-su -c tsctl login           # 打印登录链接
-su -c tsctl restart         # 重启 tailscaled（修改设置后使用）
-su -c tsctl config set TS_SOCKS5 1
-su -c tsctl update check    # 检查官方新版本
-su -c tsctl update apply    # 快速更新（不重启手机）
-su -c tsctl update status   # 查看后台快速更新的进度
-su -c tsctl rollback        # 恢复更新前的二进制
-su -c tsctl logs tailscaled 200
-su -c tsctl doctor          # 仅在本机查看，分享前先脱敏
-su -c tailscale status      # 已指向本模块守护进程的官方 CLI
+su -c 'tsctl status'                 # 状态
+su -c 'tsctl login'                  # 打印登录链接
+su -c 'tsctl restart'                # 重启 tailscaled（修改设置后使用）
+su -c 'tsctl config set TS_SOCKS5 1'
+su -c 'tsctl update check'           # 检查官方新版本
+su -c 'tsctl update apply'           # 快速更新（不重启手机）
+su -c 'tsctl update status'          # 查看后台快速更新的进度
+su -c 'tsctl rollback'               # 恢复更新前的二进制
+su -c 'tsctl logs tailscaled 200'
+su -c 'tsctl doctor --summary'       # 预览适合反馈的诊断摘要
+su -c 'tsctl doctor'                 # 仅在本机查看，分享前先脱敏
+su -c 'tailscale status'             # 已指向本模块守护进程的官方 CLI
 ```
 
 如果 `/system/bin` 没有被挂载（例如 KernelSU 没装 metamodule），把上面的 `tsctl` 换成 `/data/adb/modules/tailscale_xio/scripts/tsctl` 即可。
@@ -87,6 +105,8 @@ su -c tailscale status      # 已指向本模块守护进程的官方 CLI
 ## 设置
 
 设置文件在 `/data/adb/tailscale_xio/config/settings.conf`，也可以在图形界面里修改。以 `TS_` 开头的设置要在 `tsctl restart` 之后生效。
+
+服务运行时，概览和 `tsctl status` 会列出与本次启动不同的设置。改回原值后，待重启提示会消失。服务停止时，保存的设置在下次启动时生效。端口请使用十进制整数，不加前导零。代理监听端口范围为 1–65535，只有 `TS_PORT` 支持 `0`。
 
 | 设置 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -102,7 +122,7 @@ su -c tailscale status      # 已指向本模块守护进程的官方 CLI
 | `UPDATE_PROXY` | 空 | 快更专用代理，留空直连。不会改变 Tailscale 流量或手机的系统代理 |
 | `STATUS_IN_DESCRIPTION` | `1` | 在模块描述里显示运行状态 |
 | `KEEP_DATA_ON_UNINSTALL` | `1` | 卸载模块时保留登录状态 |
-| `LOG_MAX_KB` | `1024` | 日志文件超过这个大小（KB）后轮转 |
+| `LOG_MAX_KB` | `1024` | 每个日志文件的轮转阈值，范围 64–102400 KB。监控进程约每分钟检查一次，各保留上一份日志，无需重启 |
 
 ### 让手机上的 App 访问 tailnet
 
@@ -121,15 +141,17 @@ su -c tailscale status      # 已指向本模块守护进程的官方 CLI
 }
 ```
 
-MagicDNS 名称（`*.ts.net`）只有在 sing-box 能拿到域名时（开启嗅探或使用 FakeIP）才能按域名分流到这个出站；直接用 100.x 地址最省事。代理只监听本机，但手机上的任何 App 都能使用它，这也是它默认关闭的原因。
+MagicDNS 名称（`*.ts.net`）只有在 sing-box 能拿到域名时（开启嗅探或使用 FakeIP）才能按域名分流到这个出站。直接用 100.x 地址最省事。代理默认关闭。使用 `127.0.0.1` 或 `[::1]` 时，同一台手机上的其他 App 也能使用它。改用非本机监听地址时，WebUI 会要求确认其他设备可能获得访问权限。
 
 ## 更新机制
 
 - **正常路径**：CI 构建 → GitHub Release → `update.json` → root 管理器提示更新 → 安装后重启手机。CI 下载官方 tarball 时会校验 TLS 证书和 SHA-256，这是最可靠的更新渠道。
-- **快速更新**：需要 Android 的 `/system/bin/curl` 和可验证的 HTTPS 连接。模块验证官方 tarball 的 SHA-256，保存当前二进制和状态，再更换版本。原本在线的节点必须恢复 `Running`。更新中断或恢复失败时，请运行 `tsctl rollback`。系统 curl 不可用时，通过 root 管理器安装 Release ZIP。
+- **快速更新**：需要 Android 的 `/system/bin/curl` 和可验证的 HTTPS 连接。模块验证官方 tarball 的 SHA-256，保存当前二进制和状态，再更换版本。原本在线的节点必须恢复 `Running`。若提示需要恢复，请运行 `tsctl rollback`。系统 curl 不可用时，通过 root 管理器安装 Release ZIP。
   WebUI 通过后台进程完成更新。重新打开页面可以继续查看进度。下载时显示已下载大小、用时和重试次数。服务器提供完整大小时还会显示百分比，续传时按整个文件计算。校验、备份和重启分别显示当前阶段。
-  失败时可在弹窗查看原因，点「查看日志」直达 `tsctl` 日志。版本卡片会保留上次后台任务的失败信息。触感反馈取决于 WebUI 宿主是否支持振动，可在设置里关闭。系统开启减少动态效果时，页面会停用动效和触感反馈。
+  失败时可在弹窗查看原因，点「查看日志」直达 `tsctl` 日志。重新打开页面时，版本卡片会提示上次后台任务的失败或中断。下载阶段中断时，可核对日志后重试。触感反馈取决于 WebUI 宿主是否支持振动，可在设置里关闭。系统开启减少动态效果时，页面会停用动效和触感反馈。
 - 版本号格式是 `v<Tailscale 版本>-r<模块修订号>`。`versionCode` 用 `YYYYMMDDNN`，保证始终递增。
+
+更新时可点「后台运行」查看设备和日志，点「查看进度」返回。收起弹窗不会取消任务。未指定版本的 `tsctl update apply` 遇到比当前版本更旧的版本列表时会保留现有版本。更新和回滚都会先在目标目录暂存并核对两个程序，再停止服务。普通回滚保留当前登录状态，中断恢复按备份标记处理。
 
 ## 更新下载与代理
 
@@ -173,13 +195,16 @@ tsctl update check --json
 | curl 35 或 60 | 检查设备时间、证书链和 TLS 连接。保留证书校验 |
 | curl 97 | 检查 SOCKS 协议、认证要求和代理上游 |
 | 校验失败 | 检查镜像是否返回完整的原始压缩包，确认渠道和架构，尝试恢复默认 |
+| 更新代理无效 | 检查和下载都会暂停。在「更新下载」里重新填写并测试代理。确需直连时，留空保存并确认 |
+| 服务监控已退出 | 先确认能否短暂断开，再执行 `tsctl restart` 恢复监控。单独执行 `tsctl start` 不会启动第二个服务 |
 | 更新被中断 | 先查看 `tsctl update status --json`。若提示需要恢复，可在版本卡片回滚或运行 `tsctl rollback`。旧模块迁移恢复使用 `tsctl migrate restore` |
 
 ## 隐私与诊断
 
 - 登录状态、备份和迁移副本可能含节点私钥。不要上传数据目录、原始诊断输出、登录链接、Auth Key 或未经处理的截图。
+- 优先用「日志 → 诊断摘要」或 `tsctl doctor --summary`。摘要只列出构建号、程序版本、架构、root 管理器类型、更新渠道、运行状态、代理开关、待生效设置名及备份与恢复标记。不会读取日志或执行网络检查。确认内容后再复制。
 - `tsctl doctor` 会隐藏更新代理、镜像和额外启动参数的配置值。网络检查和日志仍可能包含主机名、IP、账号和内部域名。反馈时只提交必要的脱敏片段、模块版本、架构、更新阶段和错误码。
-- 默认卸载保留登录信息。需要清除数据时，在卸载前关闭“卸载模块时保留登录状态”，先确认备份和恢复方式。
+- 默认卸载保留登录信息。要清除数据，请先做好独立备份，再关闭「卸载模块时保留登录状态」并确认。卸载脚本只有读到唯一且明确的 `KEEP_DATA_ON_UNINSTALL=0` 时才会删除数据，设置重复或格式异常时保留。
 
 ## 文件位置
 
@@ -210,15 +235,18 @@ Release 失败时工作流会创建或更新 `Release workflow is failing` 议�
 
 ## 开发
 
-在独立 Linux 测试环境中运行。Shell 测试依赖 Bash、BusyBox、ShellCheck、Python 3、curl、OpenSSL、zip 和 unzip。WebUI 测试还需要 Playwright 与 Chromium。完整测试需要相应的系统权限，不能直接在运行生产节点的目录里测试。
+在独立 Linux 测试环境中运行。Shell 测试依赖 Bash、BusyBox、ShellCheck、Python 3、curl、OpenSSL、zip 和 unzip。发布脚本测试还需要 jq，WebUI 测试需要 Playwright 与 Chromium。完整测试需要相应的系统权限。请依次运行，避免并发启动的测试进程触发其他 `tailscaled` 实例检测。
 
 ```sh
 tools/test/run-tests.sh            # shellcheck，加上在 busybox ash 下对 tsctl、安装和卸载脚本的功能测试（使用 mock 二进制）
+bash tools/test/release-tests.sh   # 在临时目录离线测试发布计划、版本号和更新说明
 python3 tools/test/webui_e2e.py    # 用 Playwright 对 WebUI 做端到端测试，同时生成截图
 tools/build.sh --arch arm64        # 用最新 stable 版本打包到 dist/
 ```
 
 在桌面浏览器里直接打开 `module/webroot/index.html`，会以预览模式显示示例数据，方便调整界面。
+
+离线打包时指定 `--ts-version` 和 `--tarball-dir`，每种架构都要提供官方 `tailscale_<版本>_<架构>.tgz` 与同名 `.tgz.sha256`。若第一个压缩包不含 `LICENSE`，在同一目录放入对应版本的 `tailscale_<版本>.LICENSE`，否则脚本会尝试在线获取许可证。使用相同的 `SOURCE_DATE_EPOCH`、工具和输入可以复现安装包。
 
 ## 已知限制
 

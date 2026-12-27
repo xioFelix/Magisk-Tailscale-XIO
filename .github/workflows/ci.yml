@@ -41,6 +41,9 @@ jobs:
             sudo apt-get install -y -qq "${need[@]}"
           fi
 
+      - name: Test release bookkeeping offline
+        run: bash tools/test/release-tests.sh
+
       - name: Resolve the latest Tailscale version
         if: matrix.runner == 'ubuntu-26.04'
         id: ts
@@ -70,7 +73,10 @@ jobs:
         if: matrix.runner == 'ubuntu-26.04'
         with:
           name: tailscale_xio-ci-${{ github.run_number }}
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
           retention-days: 14
 
   webui:

@@ -33,6 +33,7 @@ check() { # check "name" command...
   shift
   if "$@" > /dev/null 2>&1; then ok "$name"; else bad "$name"; fi
 }
+rejects() { ! "$@"; }
 wait_until() { # wait_until SECONDS command...
   local n=$1 i=0
   shift
@@ -63,7 +64,7 @@ SC_FILES=(module/scripts/tsctl module/scripts/common.sh module/scripts/update.sh
   module/service.sh module/action.sh module/uninstall.sh module/system/bin/tailscale module/system/bin/tsctl)
 if command -v shellcheck > /dev/null; then
   if out=$(cd "$ROOT" && shellcheck -s sh -x "${SC_FILES[@]}" 2>&1) &&
-    out2=$(cd "$ROOT" && shellcheck tools/build.sh tools/build-webui.sh tools/release.sh tools/test/run-tests.sh 2>&1); then
+    out2=$(cd "$ROOT" && shellcheck tools/build.sh tools/build-webui.sh tools/release.sh tools/test/*.sh 2>&1); then
     ok "shellcheck clean"
   else
     bad "shellcheck" "$out ${out2:-}"
@@ -193,12 +194,35 @@ done
 # grep pass, and the test reports success for a build that never happened.
 check "zip has no module.prop.in" sh -c "unzip -l '$ZIP' > /dev/null 2>&1 && ! unzip -l '$ZIP' | grep -q module.prop.in"
 check "module.prop rendered" sh -c "unzip -p '$ZIP' module.prop | grep -qx 'versionCode=2026120601'"
+check "upstream license is bundled" sh -c "unzip -p '$ZIP' licenses/tailscale-LICENSE | grep -qx 'License fixture'"
+check "no development files, state or local logs in the package" rejects grep -Eq '(^|/)(\.git|\.cache|tests?|tools|dist|__pycache__)/|\.(log|state|key|pem|tgz|pyc)$' <<< "$(unzip -Z1 "$ZIP")"
 SUM1=$(sha256sum "$ZIP" 2> /dev/null | cut -d' ' -f1)
 SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
   --version-code 2026120601 --arch "$INSTALL_ARCH" --tarball-dir "$TB" --out "$T/dist2" > /dev/null 2>&1
 SUM2=$(sha256sum "$T/dist2/tailscale_xio-v1.106.4-r1.zip" 2> /dev/null | cut -d' ' -f1)
 # Two empty sums would compare equal, so require a sum to exist first.
 check "build is reproducible" test -n "$SUM1" -a "$SUM1" = "$SUM2"
+
+build_fixture() {
+  SOURCE_DATE_EPOCH=1700000000 bash "$ROOT/tools/build.sh" --ts-version 1.106.4 --version v1.106.4-r1 \
+    --version-code 2026120601 --arch "$INSTALL_ARCH" --tarball-dir "$TB" --out "$T/dist2" "$@"
+}
+check "bad architecture separator is rejected" rejects build_fixture --arch "$INSTALL_ARCH,"
+check "duplicate architecture is rejected" rejects build_fixture --arch "$INSTALL_ARCH,$INSTALL_ARCH"
+check "ambiguous versionCode is rejected" rejects build_fixture --version-code 000001
+mv "$TB/$TEST_PACKAGE.tgz.sha256" "$TB/held.sha256"
+check "missing local checksum stops the build" rejects build_fixture
+mv "$TB/held.sha256" "$TB/$TEST_PACKAGE.tgz.sha256"
+check "rejected builds preserve existing output" test "$SUM1" = "$(sha256sum "$T/dist2/${ZIP##*/}" | cut -d' ' -f1)"
+fixture_url='https://example.org/update.json?one=1&two=2'
+check "update URL builds" build_fixture --update-json "$fixture_url"
+check "update URL retains ampersand" grep -Fxq "updateJson=$fixture_url" <<< "$(unzip -p "$T/dist2/${ZIP##*/}" module.prop)"
+mkdir -p "$T/no-license"
+tar -czf "$T/no-license/$TEST_PACKAGE.tgz" -C "$TB" "$TEST_PACKAGE/tailscale" "$TEST_PACKAGE/tailscaled"
+(cd "$T/no-license" && sha256sum "$TEST_PACKAGE.tgz" > "$TEST_PACKAGE.tgz.sha256")
+echo "Companion license" > "$T/no-license/tailscale_1.106.4.LICENSE"
+check "offline build accepts a companion license" build_fixture --tarball-dir "$T/no-license"
+check "offline build includes the companion license" grep -Fxq "Companion license" <<< "$(unzip -p "$T/dist2/${ZIP##*/}" licenses/tailscale-LICENSE)"
 
 # --cache-dir is what CI uses to avoid re-downloading the same tarball every run.
 CACHE=$T/cache
@@ -274,9 +298,11 @@ check "prepare is idempotent" tsctl migrate prepare
 check "restore migration" tsctl migrate restore
 check "restore re-enables old module and boot script" test ! -e "$OLD/disable" -a -f "$T/adb/service.d/tailscaled_service.sh" -a -f "$MODDIR/skip_mount"
 check "migration can be prepared again" tsctl migrate prepare
-echo 'TS_VERBOSE="2"' > "$DATA/config/settings.conf"
+printf '%s' 'TS_VERBOSE="2"' > "$DATA/config/settings.conf"
 (cd "$MODDIR" && unzip -q -o "$ZIP" -x 'META-INF/*' && TSX_DATA_DIR=$DATA TSX_ADB_DIR=$T/adb LANG=C "$BB" sh "$T/installer.sh" "$MODDIR") > /dev/null 2>&1
-check "reinstall keeps user settings" grep -qx 'TS_VERBOSE="2"' "$DATA/config/settings.conf"
+check "reinstall keeps the final setting without a trailing newline" grep -qx 'TS_VERBOSE="2"' "$DATA/config/settings.conf"
+check "reinstall adds missing defaults on their own lines" grep -qx 'TS_TUN="userspace-networking"' "$DATA/config/settings.conf"
+check "settings remain private" test "$(stat -c %a "$DATA/config/settings.conf")" = 600
 check "reinstall adds new keys" grep -q '^TS_SOCKS5=' "$DATA/config/settings.conf"
 check "reinstall keeps state" grep -q state-v2 "$DATA/state/tailscaled.state"
 sed -i 's/^TS_VERBOSE=.*/TS_VERBOSE="0"/' "$DATA/config/settings.conf"
@@ -316,8 +342,14 @@ check "webui-state daemon running" test "$(jq_get "d['daemon']['state']" <<< "$s
 check "webui-state backend" test "$(jq_get "d['status']['BackendState']" <<< "$state")" = Running
 check "webui-state prefs" test "$(jq_get "d['prefs']['RouteAll']" <<< "$state")" = False
 check "webui-state config" test "$(jq_get "d['config']['TS_PORT']" <<< "$state")" = 41641
+check "runtime snapshot matches the first start" test "$(jq_get "d['daemon']['runtime'] == {'mode':'userspace-networking','socks5':'','httpProxy':'','pending':[]}" <<< "$state")" = True
+check "runtime snapshot is private" test "$(stat -c %a "$DATA/run/daemon.conf")" = 600
 check "webui-state module" test "$(jq_get "d['module']['tsVersion'] + d['module']['version']" <<< "$state")" = "1.106.4v1.106.4-r1"
 check "status --json is valid" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' status --json | python3 -c 'import json,sys; json.load(sys.stdin)'"
+printf '{"latest":' > "$DATA/run/update.json"
+printf '{"ok":' > "$DATA/run/update.result"
+check "truncated update caches do not break status" test "$(tsctl webui-state | jq_get "d['update'] is None and d['lastUpdate'] is None and d['status']['BackendState']=='Running'")" = True
+rm -f "$DATA/run/update.json" "$DATA/run/update.result"
 out=$(tsctl status)
 check "human status" grep -q "ipv4       100.64.0.1" <<< "$out"
 check "ts passthrough" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' ts ip -4 | grep -qx 100.64.0.1"
@@ -348,12 +380,46 @@ echo "== config"
 check "rejects unknown key" sh -c "! '$BB' sh '$MODDIR/scripts/tsctl' config set FOO 1"
 check "rejects bad value" sh -c "! '$BB' sh '$MODDIR/scripts/tsctl' config set TS_SOCKS5_ADDR 'x; rm -rf /'"
 check "rejects bad port" sh -c "! '$BB' sh '$MODDIR/scripts/tsctl' config set TS_PORT 70000"
+for addr in '999.10.0.1:1080' '01.1.2.3:1' '1.2.3.4:0' '127.0.0.1:65536' '192..168.1:10' '10.0.0.1:009'; do
+  check "rejects invalid listener $addr" rejects tsctl config set TS_SOCKS5_ADDR "$addr"
+done
+check "rejects ambiguous config key" rejects tsctl config get 'TS_TUN TS_PORT'
+check "rejects multiline interface name" rejects tsctl config set TS_TUN $'tailscale0\nextra'
+check "rejects multiline extra flags" rejects tsctl config set TS_EXTRA_ARGS $'--flag\n--other'
+check "invalid group keeps original port" rejects tsctl config set TS_PORT 5555 TS_HTTP_PROXY_ADDR 'x:0'
+check "failed group left port unmodified" test "$(tsctl config get TS_PORT)" = 41641
+check "accepts IPv6 loopback" tsctl config set TS_HTTP_PROXY_ADDR '[::1]:65535'
+tsctl config set TS_HTTP_PROXY_ADDR '127.0.0.1:1056' >/dev/null
+tsctl config set TS_PORT 0 TS_EXTRA_ARGS '--extra=private-value' >/dev/null
+state=$(tsctl webui-state)
+check "pending settings survive a new tsctl invocation" test "$(jq_get "d['daemon']['runtime']['pending']" <<< "$state")" = "['TS_PORT', 'TS_EXTRA_ARGS']"
+check "human status names changed keys" grep -q 'pending.*TS_PORT TS_EXTRA_ARGS' <<< "$(tsctl status)"
+tsctl config set TS_PORT 41641 TS_EXTRA_ARGS '' >/dev/null
+check "reverting changes removes the restart requirement" test "$(tsctl webui-state | jq_get "d['daemon']['runtime']['pending']")" = '[]'
+cp "$DATA/run/daemon.conf" "$T/live.conf"
+sed -i '1s/.*/pid=0/' "$DATA/run/daemon.conf"
+check "ignores a snapshot written for another PID" test "$(tsctl webui-state | jq_get "d['daemon']['runtime']")" = None
+mv "$T/live.conf" "$DATA/run/daemon.conf"
 check "set two keys" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' config set TS_SOCKS5 1 TS_SOCKS5_ADDR 127.0.0.1:1080 | grep -q restart"
 printf 'garbage line\nTS_VERBOSE=banana\n' >> "$DATA/config/settings.conf"
 check "garbage in settings.conf is ignored" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' config get TS_VERBOSE | grep -qx 0"
 tsctl restart > /dev/null 2>&1
 check "restart applies the SOCKS5 flag" grep -q -- "--socks5-server=127.0.0.1:1080" "$MOCK/tailscaled.args"
 tsctl config set TS_SOCKS5 0 > /dev/null
+state=$(tsctl webui-state)
+check "saved switch does not hide a live proxy" test "$(jq_get "d['config']['TS_SOCKS5']=='0' and d['daemon']['runtime']['socks5']=='127.0.0.1:1080'" <<< "$state")" = True
+printf '%s\n' 'do-not-share@example.org https://private.example.net/ tskey-auth-fake' >> "$DATA/logs/tsctl.log"
+summary=$(tsctl doctor --summary)
+check "summary reports active mode and pending keys" grep -q 'mode=userspace socks5=on http=off' <<< "$summary"
+check "summary identifies a pending change" grep -qx 'pending=TS_SOCKS5' <<< "$summary"
+check "summary omits logs, addresses, paths and names" rejects grep -Eq 'example|tskey-|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|/|@|mock|test-phone' <<< "$summary"
+check "summary rejects mistyped options" rejects tsctl doctor --summarize
+before=$(ts_pid)
+tsctl config set LOG_MAX_KB 64 >/dev/null
+head -c 70000 /dev/zero >> "$DATA/logs/tailscaled.log"
+check "live log limit rotates without restart" wait_until 15 test -s "$DATA/logs/tailscaled.log.1"
+check "log rotation keeps the daemon and pending settings" test "$(ts_pid)" = "$before" -a "$(tsctl webui-state | jq_get "d['daemon']['runtime']['pending']")" = "['TS_SOCKS5']"
+tsctl config set LOG_MAX_KB 1024 >/dev/null
 tsctl config set STATUS_IN_DESCRIPTION 0 > /dev/null
 check "status can be hidden from the description" test "$(desc)" = "$(cat "$MODDIR/description.txt")"
 sleep 2
@@ -482,7 +548,7 @@ rm -f "$PK/auth"
 check "proxy check does not change saved settings" test -z "$(tsctl config get UPDATE_PROXY)"
 check "proxy check does not touch release cache" test "$before" = "$(cat "$DATA/run/update.json")"
 check "official alternate is the default" test "$(tsctl config get UPDATE_MIRRORS)" = https://dl.tailscale.com
-for bad_url in 'http://example.org' 'https://a@b.test' 'https://a.test?key=value' 'https://a.test/../escape' 'https://a.test:65536' 'https://a.test,,https://b.test'; do
+for bad_url in 'http://example.org' 'https://a@b.test' 'https://a.test?key=value' 'https://a.test/../escape' 'https://a.test:65536' 'https://a.test,,https://b.test' 'https://a.test,https://a.test/' 'https://a.test//dir' 'https://pkgs.tailscale.com'; do
   if tsctl config set UPDATE_MIRRORS "$bad_url" >/dev/null 2>&1; then bad "accepted invalid mirror"; else ok "rejects invalid mirror"; fi
 done
 out=$(tsctl config set UPDATE_MIRRORS '' UPDATE_PROXY 'http://private@test.invalid:8080' 2>&1)
@@ -495,6 +561,21 @@ out=$(TSX_DL_TRIES=1 tsctl update check --json)
 check "proxy failure does not silently go direct" grep -q 'via proxy' <<< "$out"
 check "proxy address omitted from error" test "$(jq_get "'127.0.0.1' not in d['error']" <<< "$out")" = True
 tsctl config set UPDATE_PROXY "" >/dev/null
+printf 'UPDATE_PROXY="http://private@test.invalid:8080"\n' >> "$DATA/config/settings.conf"
+before=$(grep -c 'GET ' "$PK/server.log")
+out=$(tsctl update check --json)
+check "unusable saved proxy blocks metadata" test "$(jq_get "not d['tlsVerified'] and 'invalid saved update proxy' in d['error']" <<< "$out")" = True
+out=$(tsctl update apply 1.200.0 --json)
+check "explicit update cannot bypass a broken proxy" test "$(jq_get "not d['ok'] and 'invalid saved update proxy' in d['message']" <<< "$out")" = True
+check "broken proxy results in no direct requests" test "$before" = "$(grep -c 'GET ' "$PK/server.log")"
+out=$(tsctl webui-state)
+check "status signals repair without including the invalid address" test "$(jq_get "d['updateProxyInvalid'] and 'private@test.invalid' not in str(d)" <<< "$out")" = True
+check "a replacement proxy can still be tested" tsctl update test-proxy "$proxy_url" --json
+tsctl config set UPDATE_PROXY "" >/dev/null
+check "repair discards the obsolete proxy warning" test ! -f "$DATA/run/update.json"
+check "clearing invalid proxy restores downloads" tsctl update check --json
+check "unknown update options are refused" rejects tsctl update check --detach
+check "unexpected rollback arguments never start a worker" rejects tsctl rollback --detach --dry-run
 pkg=tailscale_1.200.0_$TARBALL_ARCH.tgz
 mkdir -p "$PK"/{mirror,origin}/stable
 cp "$PK/stable/$pkg.sha256" "$PK/origin/stable/"
@@ -504,6 +585,14 @@ echo truncated > "$PK/origin/stable/$pkg"
 primary=$TSX_PKGS_BASE
 out=$(TSX_PKGS_ALT="$primary" TSX_PKGS_BASE="$primary/missing" tsctl update check --json)
 check "official metadata falls back" test "$(jq_get "d['available']" <<< "$out")" = True
+echo 'invalid release page' > "$PK/origin/stable/index.html"
+out=$(TSX_PKGS_ALT="$primary" TSX_PKGS_BASE="$primary/origin" tsctl update check --json)
+check "HTTP 200 with invalid metadata tries the official alternate" test "$(jq_get "d['latest']" <<< "$out")" = 1.200.0
+echo '{"TarballsVersion":"1.0.0"}' > "$PK/origin/stable/index.html"
+out=$(TSX_PKGS_BASE="$primary/origin" tsctl update apply --json)
+check "automatic update never downgrades a newer node" grep -q 'keeping 1.106.4' <<< "$out"
+check "detached update rejects malformed versions before starting" rejects tsctl update apply nonsense --detach --json
+echo 'not a checksum' > "$PK/origin/stable/$pkg.sha256"
 # Exercise the real fetch pipeline without swapping the installed binaries.
 fetch_test() {
   "$BB" sh -s -- "$MODDIR" "$PK" "$TARBALL_ARCH" <<'SH'
@@ -519,6 +608,14 @@ SH
 }
 check "official alternate replaces bad primary archive" env TSX_PKGS_BASE="$primary/origin" TSX_PKGS_ALT="$primary" "$BB" sh "$MODDIR/scripts/tsctl" update apply 1.200.0 --json
 check "official fallback archive verified" grep -q "verified archive from alternate" "$DATA/logs/tsctl.log"
+check "invalid official checksum retried at alternate" grep -q 'invalid official checksum.*trying alternate' "$DATA/logs/tsctl.log"
+backup="$DATA/backup/$(cat "$DATA/backup/current")"
+cp "$backup/tailscaled" "$T/good-backup"
+echo 'broken backup' > "$backup/tailscaled"
+before=$(ts_pid)
+check "rollback refuses an unusable backup" rejects tsctl rollback --json
+check "bad backup leaves the running daemon and recovery state untouched" test "$(ts_pid)" = "$before" -a ! -e "$DATA/backup/update-pending" -a ! -e "$MODDIR/bin/.tailscale.new"
+cp "$T/good-backup" "$backup/tailscaled"
 tsctl rollback >/dev/null
 tsctl config set UPDATE_MIRRORS "$primary/missing,$primary/mirror/" >/dev/null
 TSX_PKGS_BASE="$primary/origin" check "custom fallback chain replaces partial file" fetch_test
@@ -570,6 +667,13 @@ check "recovery marker cleared after verification" test ! -e "$DATA/backup/updat
 echo "== detached quick update (the path the WebUI uses)"
 out=$(tsctl update status --json)
 check "update status is idle before an update" test "$(jq_get "str(d['running']) + '|' + d['phase']" <<< "$out")" = "False|"
+echo '{"phase":"download","version":"1.200.0","since":123,"pid":0}' > "$DATA/run/update.state"
+check "vanished worker has no invented elapsed duration" test "$(tsctl update status | jq_get "d['phase']=='interrupted' and d['elapsed'] is None")" = True
+check "page reopen reports an interrupted download without requiring rollback" test "$(tsctl webui-state | jq_get "d['lastUpdate']['interrupted'] and d['daemon']['state']=='running'")" = True
+echo '{"phase":"done","version":"1.200.0","since":000008,"finished":000009}' > "$DATA/run/update.state"
+check "numeric fields in old status records are normalized" test "$(tsctl update status | jq_get "d['since']==8 and d['elapsed']==1")" = True
+check "completed phase is never reported as an interrupted download" test "$(tsctl webui-state | jq_get "d['lastUpdate']")" = None
+rm -f "$DATA/run/update.state"
 touch "$PK/drop"
 size=$(stat -c %s "$PK/stable/tailscale_1.200.0_$TARBALL_ARCH.tgz")
 out=$(tsctl update apply 1.200.0 --detach --json)
@@ -588,6 +692,9 @@ rm -f "$PK/drop"
 check "the detached update finishes" wait_until 60 sh -c "'$BB' sh '$MODDIR/scripts/tsctl' update status --json | grep -Eq '\"phase\":\"(done|failed)\"'"
 out=$(tsctl update status --json)
 check "the detached update reports success" test "$(jq_get "str(d['result']['ok']) + '|' + d['phase']" <<< "$out")" = "True|done"
+elapsed=$(jq_get "d['elapsed']" <<< "$out")
+sleep 1
+check "completed update elapsed time stops increasing" test "$elapsed" != None -a "$(tsctl update status | jq_get "d['elapsed']")" = "$elapsed"
 check "the detached update installed 1.200.0" sh -c "'$MODDIR/bin/tailscale' version | head -n1 | grep -qx 1.200.0"
 check "the quick update is logged" grep -q 'update: now on 1.200.0' "$DATA/logs/tsctl.log"
 echo 'online state' > "$DATA/backup/update-pending"
@@ -657,18 +764,35 @@ fi
 echo "== stop"
 sup=$(cat "$DATA/run/supervisor.pid")
 tp=$(ts_pid)
+kill -KILL "$sup"
+check "lost supervisor is detected" wait_until 5 gone "$sup"
+check "orphaned daemon is shown as unsupervised" test "$(tsctl webui-state | jq_get "d['daemon']['state']")" = unsupervised
+check "start refuses to launch a second daemon" rejects tsctl start
+check "existing orphan continues to run" test "$(ts_pid)" = "$tp"
+check "an explicit restart restores supervision" tsctl restart
+check "old orphan is gone after restart" gone "$tp"
+sup=$(cat "$DATA/run/supervisor.pid")
+tp=$(ts_pid)
 out=$(tsctl stop)
 check "stop" grep -q stopped <<< "$out"
 check "supervisor gone" gone "$sup"
 check "tailscaled gone" gone "$tp"
+check "stop clears runtime snapshot and uptime" test ! -e "$DATA/run/daemon.conf" -a ! -e "$DATA/run/tailscaled.started"
 check "description shows stopped" grep -q Stopped <<< "$(desc)"
+touch "$MODDIR/bin/.tailscale.new" "$MODDIR/bin/.tailscaled.new" "$DATA/run/authkey.stale"
 check "boot starts it" sh -c "'$BB' sh '$MODDIR/scripts/tsctl' boot && sleep 3 && grep -qx running '$DATA/run/state'"
+check "boot removes abandoned staging files" test ! -e "$MODDIR/bin/.tailscaled.new" -a ! -e "$MODDIR/bin/.tailscale.new" -a ! -e "$DATA/run/authkey.stale"
 tsctl stop > /dev/null
 
 echo "== uninstall"
 "$BB" sh "$MODDIR/uninstall.sh"
 check "uninstall keeps the state by default" test -f "$DATA/state/tailscaled.state" -a ! -d "$DATA/run"
-sed -i 's/^KEEP_DATA_ON_UNINSTALL=.*/KEEP_DATA_ON_UNINSTALL="0"/' "$DATA/config/settings.conf"
+for value in '0garbage' '"0bad"' '"0' '00' '0 extra' $'1\nKEEP_DATA_ON_UNINSTALL=0'; do
+  printf 'KEEP_DATA_ON_UNINSTALL=%s\n' "$value" > "$DATA/config/settings.conf"
+  "$BB" sh "$MODDIR/uninstall.sh"
+  check "ambiguous wipe flag preserves the state" test -f "$DATA/state/tailscaled.state"
+done
+echo 'KEEP_DATA_ON_UNINSTALL="0" # wipe requested' > "$DATA/config/settings.conf"
 "$BB" sh "$MODDIR/uninstall.sh"
 check "uninstall wipes data when asked" test ! -d "$DATA"
 

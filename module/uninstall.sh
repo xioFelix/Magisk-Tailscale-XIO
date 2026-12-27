@@ -11,8 +11,15 @@ if [ -f "$MODDIR/scripts/tsctl" ]; then
   "$shell" "$MODDIR/scripts/tsctl" stop > /dev/null 2>&1 || exit 0
 fi
 
-keep=$(sed -n 's/^KEEP_DATA_ON_UNINSTALL=["'"'"']\{0,1\}\([01]\).*/\1/p' "$DATA_DIR/config/settings.conf" 2> /dev/null | tail -n 1)
-if [ "$keep" = 0 ]; then
+# Deleting a node identity needs one explicit, unambiguous opt-out. A
+# truncated value, duplicate entry or unreadable file keeps the state.
+if awk '
+  /^[[:space:]]*KEEP_DATA_ON_UNINSTALL([[:space:]]|=|$)/ {
+    count++
+    wipe = /^KEEP_DATA_ON_UNINSTALL=(0|"0"|\0470\047)([[:space:]]+#.*|[[:space:]]*)$/
+  }
+  END { exit !(count == 1 && wipe) }
+' "$DATA_DIR/config/settings.conf" 2> /dev/null; then
   rm -rf "$DATA_DIR"
 else
   rm -rf "$DATA_DIR/run" "$DATA_DIR/tmp"
