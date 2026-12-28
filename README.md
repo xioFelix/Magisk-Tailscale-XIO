@@ -233,17 +233,22 @@ To ship a module change that does not involve a Tailscale version bump, write th
 
 The Release workflow uses six-hour windows starting at 00:00, 06:00, 12:00 and 18:00 UTC. [GitHub can delay or drop scheduled events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule), so it requests a run at minutes 13 and 43 of each hour. The first successful check in a window, including any required release, records a small Actions cache entry. Later runs in that window skip the upstream request. A failed check can retry at the next trigger. A missing cache entry allows an extra check. Manual runs always proceed.
 
-In **Actions → Release**, the summary of each scheduled run shows the matching cron rule, the runner's UTC time, the window and the result. Each of the 12 time slots has its own rule. A delayed event counts toward the window in which it runs. Look for a successful **Plan** step to confirm an actual check. Exact check times depend on GitHub scheduling.
+**Follow-up checks** use GitHub [environment wait timers](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#wait-timer). The first scheduled event in each window also prepares checks for the next three windows. The first delay rounds up to whole hours to target the first hour of the next window. The other two checks wait another 6 and 12 hours. They share the normal release lock and success markers. Follow-ups never start another batch, so a long interruption in cron delivery can still leave gaps.
+
+In **Actions → Release**, `current` runs immediately. The `next` and `later` jobs can show as waiting without occupying a runner or the release lock. Inspect each job's **Plan** step and summary to verify the actual check time, trigger and result. The root manager controls when the phone refreshes its update manifest.
+
+Forks use cron alone by default. To enable follow-ups, create `xio-check-1h` through `xio-check-6h` and `xio-check-12h` in **Settings → Environments**. Set their wait timers to 60, 120, 180, 240, 300, 360 and 720 minutes respectively. Then set the repository variable `XIO_CHECK_TIMERS` to `true`. To prepare the first batch immediately, run Release on the default branch with `prepare_followups` checked. Turning the variable off stops new batches. Pending jobs still run.
 
 A failed release opens or updates the `Release workflow is failing` issue. Recovery closes it automatically.
 
 ## Development
 
-Use an isolated Linux environment with Bash, BusyBox, ShellCheck, Python 3, curl, OpenSSL, zip and unzip. The release tests require jq. Browser tests require Playwright and Chromium. Run the suites in sequence with the required system privileges. Concurrent test daemons can trigger the check for another `tailscaled` instance.
+Use an isolated Linux environment with Bash, BusyBox, ShellCheck, Python 3, curl, OpenSSL, zip and unzip. The release tests require jq and the schedule tests require PyYAML. Browser tests require Playwright and Chromium. Run the suites in sequence with the required system privileges. Concurrent test daemons can trigger the check for another `tailscaled` instance.
 
 ```sh
 tools/test/run-tests.sh            # shellcheck, plus functional tests of tsctl, the installer and the uninstaller under busybox ash, against mock binaries
 bash tools/test/release-tests.sh   # offline release planning, version and changelog checks in a temporary directory
+python3 tools/test/schedule-tests.py  # offline checks of UTC windows, delays and early starts
 python3 tools/test/webui_e2e.py    # Playwright end-to-end test of the WebUI, which also writes screenshots
 tools/build.sh --arch arm64        # package the latest stable version into dist/
 ```

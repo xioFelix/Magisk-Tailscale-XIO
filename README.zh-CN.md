@@ -233,17 +233,22 @@ tsctl update check --json
 
 Release 工作流按 UTC 00:00、06:00、12:00、18:00 划分 6 小时时段，对应北京时间 08:00、14:00、20:00、次日 02:00。[GitHub 可能延迟或跳过定时任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，因此每小时第 13、43 分钟各安排一次触发。每个时段首次检查成功且所需发布完成后，工作流会在 Actions 缓存中记录结果，同一时段的后续运行会跳过上游请求。失败后可在下次触发时重试。缓存丢失时会多检查一次。手动运行始终执行。
 
-每个时段的 12 个触发时间点分别使用一条规则。打开 **Actions → Release** 中的定时运行，摘要会显示触发规则、实际启动时间（UTC）、所属时段和检查结果。延迟到达的任务按实际运行时段处理。查看 **Plan** 步骤是否成功执行，就能确认这次是否实际检查了版本。具体时间取决于 GitHub 调度。
+**延时补查**。本仓库使用 GitHub 的[环境等待计时器](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#wait-timer)。每个时段首次收到定时事件时，会为接下来三个时段各安排一次补查。首次补查按小时向上取整，目标是下个时段的第一个小时，其余两次再等 6 和 12 小时。补查沿用相同的去重和发布逻辑，不会继续安排新任务。若 GitHub 长时间没有投递新事件，仍可能漏查。
+
+在 **Actions → Release** 中，`current` 立即检查，`next` 和 `later` 可能显示为等待中。等待期间不占用运行器或发布锁。查看各任务的 **Plan** 步骤及摘要，可核对实际检查时间、触发规则和结果。手机何时刷新模块更新清单由 root 管理器决定。
+
+Fork 默认只使用定时触发。需要延时补查时，先在 **Settings → Environments** 创建 `xio-check-1h` 至 `xio-check-6h` 和 `xio-check-12h`，分别设置 60、120、180、240、300、360、720 分钟的等待时间。然后将仓库变量 `XIO_CHECK_TIMERS` 设为 `true`。可在默认分支手动运行 Release 并勾选 `prepare_followups`，立即安排首批补查。关闭该变量会停止安排新批次，已在等待的批次仍会执行。
 
 Release 失败时工作流会创建或更新 `Release workflow is failing` 议题，恢复后自动关闭。
 
 ## 开发
 
-在独立 Linux 测试环境中运行。Shell 测试依赖 Bash、BusyBox、ShellCheck、Python 3、curl、OpenSSL、zip 和 unzip。发布脚本测试还需要 jq，WebUI 测试需要 Playwright 与 Chromium。完整测试需要相应的系统权限。请依次运行，避免并发启动的测试进程触发其他 `tailscaled` 实例检测。
+在独立 Linux 测试环境中运行。Shell 测试依赖 Bash、BusyBox、ShellCheck、Python 3、curl、OpenSSL、zip 和 unzip。发布脚本测试需要 jq，调度测试需要 PyYAML，WebUI 测试需要 Playwright 与 Chromium。完整测试需要相应的系统权限。请依次运行，避免并发启动的测试进程触发其他 `tailscaled` 实例检测。
 
 ```sh
 tools/test/run-tests.sh            # shellcheck，加上在 busybox ash 下对 tsctl、安装和卸载脚本的功能测试（使用 mock 二进制）
 bash tools/test/release-tests.sh   # 在临时目录离线测试发布计划、版本号和更新说明
+python3 tools/test/schedule-tests.py  # 离线测试 UTC 时段、补查时间与提前运行保护
 python3 tools/test/webui_e2e.py    # 用 Playwright 对 WebUI 做端到端测试，同时生成截图
 tools/build.sh --arch arm64        # 用最新 stable 版本打包到 dist/
 ```

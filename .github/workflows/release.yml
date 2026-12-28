@@ -34,190 +34,87 @@ on:
         description: "Tailscale version to package, e.g. 1.106.4 (empty = latest stable)"
         type: string
         default: ""
+      prepare_followups:
+        description: "Also prepare the next three automatic checks (requires configured wait timers)"
+        type: boolean
+        default: false
 
-permissions:
-  contents: write
-
-concurrency:
-  group: release
-  cancel-in-progress: false
-  # A delayed batch of scheduled events must not displace a pending manual run.
-  queue: max
+permissions: {}
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    outputs:
-      checked: ${{ steps.plan.outcome == 'success' }}
-    steps:
-      # Use the runner's clock, even for a delayed trigger. The cache action
-      # saves the marker only after the job succeeds, including any publish.
-      - name: Select six-hour UTC window
-        if: github.event_name == 'schedule'
-        id: window
-        env:
-          CRON: ${{ github.event.schedule }}
-        run: |
-          now=$(date -u +%s)
-          start=$(( now / 21600 * 21600 ))
-          echo "start=$start" >> "$GITHUB_OUTPUT"
-          printf '### Check window starting %s\n' "$(date -u -d "@$start" '+%F %H:%M UTC')" >> "$GITHUB_STEP_SUMMARY"
-          printf 'Schedule `%s` · runner time %s\n' "$CRON" "$(date -u -d "@$now" '+%F %T UTC')" | tee -a "$GITHUB_STEP_SUMMARY"
+  current:
+    uses: ./.github/workflows/release-check.yml
+    permissions: &release-permissions
+      contents: write
+      issues: write
+    with:
+      force: ${{ inputs.force || false }}
+      tailscale_version: ${{ inputs.tailscale_version || '' }}
 
-      - name: Look up successful check
-        if: github.event_name == 'schedule'
-        id: checked
-        continue-on-error: true
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/xio-stable-checked
-          key: xio-stable-check-v1-${{ steps.window.outputs.start }}
-          lookup-only: true
-
-      - name: Skip duplicate check
-        if: steps.checked.outputs.cache-hit == 'true'
-        run: echo 'Already checked in this window. No upstream request was made.' >> "$GITHUB_STEP_SUMMARY"
-
-      # Actions are pinned to a commit SHA: a tag can be moved to point at new
-      # code, a SHA cannot. Dependabot knows how to bump pinned SHAs.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.checked.outputs.cache-hit != 'true'
-        with:
-          # A preceding run may have published and advanced the branch.
-          ref: ${{ github.ref }}
-
-      - name: Plan
-        if: steps.checked.outputs.cache-hit != 'true'
-        id: plan
-        env:
-          FORCE: ${{ inputs.force && 'true' || 'false' }}
-          PIN: ${{ inputs.tailscale_version }}
-        run: |
-          bash tools/release.sh plan
-          echo "checked_at=$(date -u '+%F %T UTC')" >> "$GITHUB_OUTPUT"
-
-      - name: Install test tools
-        if: steps.plan.outputs.release == 'true'
-        run: |
-          need=()
-          command -v busybox > /dev/null || need+=(busybox-static)
-          command -v shellcheck > /dev/null || need+=(shellcheck)
-          command -v openssl > /dev/null || need+=(openssl)
-          if [ ${#need[@]} -gt 0 ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq "${need[@]}"
-          fi
-
-      # Cache keys reject commas, so "arm64,arm" has to become "arm64-arm".
-      - name: Cache key
-        if: steps.plan.outputs.release == 'true'
-        id: cachekey
-        env:
-          ARCHES: ${{ vars.BUILD_ARCHES }}
-        run: echo "arches=$(printf '%s' "${ARCHES:-arm64}" | tr ',' '-')" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Tailscale tarballs
-        if: steps.plan.outputs.release == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .cache/tarballs
-          key: ts-tarballs-release-${{ steps.plan.outputs.ts_version }}-${{ steps.cachekey.outputs.arches }}
-
-      - name: Test
-        if: steps.plan.outputs.release == 'true'
-        run: |
-          bash tools/test/release-tests.sh
-          sudo -E env "PATH=$PATH" bash tools/test/run-tests.sh
-
-      - name: Build
-        if: steps.plan.outputs.release == 'true'
-        id: build
-        env:
-          TS_VERSION: ${{ steps.plan.outputs.ts_version }}
-          VERSION: ${{ steps.plan.outputs.version }}
-          VERSION_CODE: ${{ steps.plan.outputs.version_code }}
-          UPDATE_JSON_URL: ${{ vars.UPDATE_JSON_URL }}
-          ARCHES: ${{ vars.BUILD_ARCHES || 'arm64' }}
-        run: bash tools/build.sh --ts-version "$TS_VERSION" --version "$VERSION" --version-code "$VERSION_CODE" --arch "$ARCHES" --cache-dir .cache/tarballs
-
-      - name: Publish
-        if: steps.plan.outputs.release == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TS_VERSION: ${{ steps.plan.outputs.ts_version }}
-          VERSION: ${{ steps.plan.outputs.version }}
-          VERSION_CODE: ${{ steps.plan.outputs.version_code }}
-          ZIP_NAME: ${{ steps.build.outputs.zip_name }}
-          ZIP_URL_PREFIX: ${{ vars.ZIP_URL_PREFIX }}
-        run: |
-          set -euo pipefail
-          prefix=${ZIP_URL_PREFIX:-https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION}
-          artifacts=("dist/$ZIP_NAME" "dist/$ZIP_NAME.sha256")
-          (cd dist && sha256sum --check "$ZIP_NAME.sha256")
-          bash tools/release.sh finalize "$VERSION" "$VERSION_CODE" "$TS_VERSION" "${prefix%/}/$ZIP_NAME"
-          bash tools/release.sh notes "$VERSION" > "$RUNNER_TEMP/notes.md"
-          if gh release view "$VERSION" > /dev/null 2>&1; then
-            gh release upload "$VERSION" "${artifacts[@]}" --clobber
-          else
-            gh release create "$VERSION" "${artifacts[@]}" --title "Tailscale XIO $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add update.json CHANGELOG.md
-          git commit -m "release: $VERSION (Tailscale $TS_VERSION)"
-          git push
-
-      - name: Record successful check
-        if: steps.plan.outcome == 'success'
-        env:
-          TS_VERSION: ${{ steps.plan.outputs.ts_version }}
-          VERSION: ${{ steps.plan.outputs.version }}
-          RELEASED: ${{ steps.plan.outputs.release }}
-          CHECKED_AT: ${{ steps.plan.outputs.checked_at }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-            echo "$GITHUB_RUN_ID" > "$RUNNER_TEMP/xio-stable-checked"
-          fi
-          result="Already current"
-          if [[ "$RELEASED" == true ]]; then result="Published"; fi
-          printf 'Checked Tailscale %s at %s. %s · %s\n' \
-            "$TS_VERSION" "$CHECKED_AT" "$result" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
-
-  # A scheduled workflow that fails is silent: nobody watches the Actions tab,
-  # and the module quietly stops tracking upstream. Leave a trail that reaches
-  # the maintainer through GitHub notifications instead.
-  notify:
-    needs: release
-    # A skipped check says nothing about recovery from a prior failure.
+  # Only a new schedule or an explicit manual request can start a batch.
+  # Follow-ups never schedule other runs. Reserve one batch per window,
+  # even if an earlier batch has already checked this window.
+  reserve:
     if: >-
-      always() && (needs.release.result == 'failure' ||
-      (needs.release.result == 'success' && needs.release.outputs.checked == 'true'))
+      vars.XIO_CHECK_TIMERS == 'true' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'schedule' || inputs.prepare_followups)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      issues: write
+    concurrency:
+      group: release-followups
+      queue: max
+    outputs:
+      hours: ${{ steps.reserve.outputs.hours }}
+      anchor: ${{ steps.window.outputs.start }}
     steps:
-      - name: Report the outcome
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.release.result }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      - id: window
         run: |
-          set -euo pipefail
-          title="Release workflow is failing"
-          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-            --search "$title in:title" --json number --jq '.[0].number // empty')
+          now=$(date -u +%s)
+          echo "start=$((now / 21600 * 21600))" >> "$GITHUB_OUTPUT"
+      - id: batch
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/xio-followups
+          key: xio-followups-v1-${{ steps.window.outputs.start }}
+          lookup-only: true
+      - id: reserve
+        if: steps.batch.outputs.cache-hit != 'true'
+        env:
+          START: ${{ steps.window.outputs.start }}
+        run: |
+          # Round up to a whole hour so checks land early in the next window.
+          remaining=$((START + 21600 - $(date -u +%s)))
+          hours=$(((remaining + 3599) / 3600))
+          if (( hours < 1 )); then hours=1; fi
+          echo "hours=$hours" >> "$GITHUB_OUTPUT"
+          echo "$GITHUB_RUN_ID" > "$RUNNER_TEMP/xio-followups"
+          echo "First follow-up in $hours h, then 6 and 12 h later." >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$RESULT" = failure ]; then
-            body=$(printf 'The scheduled release run failed.\n\n%s\n\nUntil this is fixed the module keeps serving the last published version and stops tracking upstream Tailscale releases.\n' "$RUN_URL")
-            if [ -n "$existing" ]; then
-              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
-            else
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
-            fi
-          elif [ -n "$existing" ]; then
-            gh issue close "$existing" --repo "$GITHUB_REPOSITORY" \
-              --comment "Back to green: $RUN_URL"
-          fi
+  next:
+    needs: reserve
+    if: needs.reserve.outputs.hours != ''
+    uses: ./.github/workflows/release-check.yml
+    permissions: *release-permissions
+    with:
+      wait_hours: ${{ fromJSON(needs.reserve.outputs.hours) }}
+      anchor: ${{ fromJSON(needs.reserve.outputs.anchor) }}
+      slot: 1
+
+  # A failed check in the first window must not cancel later opportunities.
+  later:
+    needs: [reserve, next]
+    if: ${{ !cancelled() && needs.reserve.outputs.hours != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { hours: 6, slot: 2 }
+          - { hours: 12, slot: 3 }
+    uses: ./.github/workflows/release-check.yml
+    permissions: *release-permissions
+    with:
+      wait_hours: ${{ matrix.hours }}
+      anchor: ${{ fromJSON(needs.reserve.outputs.anchor) }}
+      slot: ${{ matrix.slot }}

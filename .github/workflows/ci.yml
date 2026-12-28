@@ -33,6 +33,7 @@ jobs:
       - name: Install test tools
         run: |
           need=()
+          /usr/bin/python3 -c 'import yaml' 2>/dev/null || need+=(python3-yaml)
           command -v busybox > /dev/null || need+=(busybox-static)
           command -v shellcheck > /dev/null || need+=(shellcheck)
           command -v openssl > /dev/null || need+=(openssl)
@@ -42,7 +43,9 @@ jobs:
           fi
 
       - name: Test release bookkeeping offline
-        run: bash tools/test/release-tests.sh
+        run: |
+          bash tools/test/release-tests.sh
+          /usr/bin/python3 tools/test/schedule-tests.py
 
       - name: Resolve the latest Tailscale version
         if: matrix.runner == 'ubuntu-26.04'
