@@ -34,7 +34,7 @@
 
 - **不占 VPN 位**：默认以 userspace 模式运行 `tailscaled`，不改路由表，可以和 sing-box 等 VPN App 同时使用。其他设备照常能通过 100.x 地址访问这台手机上的服务。
 - **守护进程**：`tailscaled` 崩溃后自动重启（指数退避）。在 root 管理器里停用模块会立即停止服务，重新启用后自动恢复，不需要重启手机。
-- **自动跟随官方版本**：GitHub Actions 每 6 小时检查一次官方 stable 版本。有新版本时，CI 会自动打包、发布 Release、更新 `update.json`，root 管理器随后就会提示模块更新。
+- **自动跟随官方版本** · GitHub Actions 以每 6 小时检查一次 Tailscale 稳定版为目标。有新版本时会自动打包、发布 Release 并更新 `update.json`，随后 root 管理器会提示模块更新。
 - **快速更新**：在手机上直接替换 Tailscale 二进制并重启服务，不用重启手机。新版本启动失败会自动回滚。
 - **图形界面（WebUI）**：显示状态、IP 和设备列表，支持登录（链接或 Auth Key）、出口节点、子网路由、本地代理、模块设置、查看日志、检查更新。日志按严重程度着色，可以只看错误或只看警告。
 - **命令行**：`tsctl`，图形界面能做的事情都能用它完成。
@@ -230,6 +230,10 @@ tsctl update check --json
    - `BUILD_ARCHES`：要构建的架构，默认 `arm64`，可选 `arm64,arm,x64,x86`。
 
 需要发布不涉及 Tailscale 版本变化的模块改动时，先在 `CHANGELOG.md` 的 `## Unreleased` 下面写更新说明，再勾选 **force** 运行 Release。
+
+Release 工作流按 UTC 00:00、06:00、12:00、18:00 划分 6 小时时段，对应北京时间 08:00、14:00、20:00、次日 02:00。[GitHub 可能延迟或跳过定时任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，因此每小时第 13、43 分钟各安排一次触发。每个时段首次检查成功且所需发布完成后，工作流会在 Actions 缓存中记录结果，同一时段的后续运行会跳过上游请求。失败后可在下次触发时重试。缓存丢失时会多检查一次。手动运行始终执行。
+
+在 **Actions → Release** 中打开一次定时运行，摘要会显示所属时段和检查结果。查看 **Plan** 步骤是否执行，就能确认这次是否实际检查了版本。具体时间取决于 GitHub 调度。
 
 Release 失败时工作流会创建或更新 `Release workflow is failing` 议题，恢复后自动关闭。
 

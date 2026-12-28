@@ -1,14 +1,15 @@
 name: Release
 
-# Checks pkgs.tailscale.com every 6 hours. When a new stable Tailscale is out,
-# packages it, publishes a GitHub release and updates update.json, which is
-# what makes "Update" show up in Magisk / KernelSU / APatch.
+# Aim for one successful check per six-hour UTC window. GitHub can delay or
+# drop scheduled events, so allow several chances to check the same window.
+# A new stable Tailscale triggers a build, a GitHub release and an update to
+# update.json so Magisk / KernelSU / APatch can offer the module update.
 # Run it by hand with "force" to release module changes without a new
 # Tailscale version, or with a pinned version to (re)package a specific one.
 
 on:
   schedule:
-    - cron: "23 */6 * * *"
+    - cron: "13,43 * * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -26,22 +27,57 @@ permissions:
 concurrency:
   group: release
   cancel-in-progress: false
+  # A delayed batch of scheduled events must not displace a pending manual run.
+  queue: max
 
 jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      checked: ${{ steps.plan.outcome == 'success' }}
     steps:
+      # Use the runner's clock, even for a delayed trigger. The cache action
+      # saves the marker only after the job succeeds, including any publish.
+      - name: Select six-hour UTC window
+        if: github.event_name == 'schedule'
+        id: window
+        run: |
+          start=$(( $(date -u +%s) / 21600 * 21600 ))
+          echo "start=$start" >> "$GITHUB_OUTPUT"
+          printf '### Check window starting %s\n' "$(date -u -d "@$start" '+%F %H:%M UTC')" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Look up successful check
+        if: github.event_name == 'schedule'
+        id: checked
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xio-stable-checked
+          key: xio-stable-check-v1-${{ steps.window.outputs.start }}
+          lookup-only: true
+
+      - name: Skip duplicate check
+        if: steps.checked.outputs.cache-hit == 'true'
+        run: echo 'Already checked in this window. No upstream request was made.' >> "$GITHUB_STEP_SUMMARY"
+
       # Actions are pinned to a commit SHA: a tag can be moved to point at new
       # code, a SHA cannot. Dependabot knows how to bump pinned SHAs.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.checked.outputs.cache-hit != 'true'
+        with:
+          # A preceding run may have published and advanced the branch.
+          ref: ${{ github.ref }}
 
       - name: Plan
+        if: steps.checked.outputs.cache-hit != 'true'
         id: plan
         env:
           FORCE: ${{ inputs.force && 'true' || 'false' }}
           PIN: ${{ inputs.tailscale_version }}
-        run: bash tools/release.sh plan
+        run: |
+          bash tools/release.sh plan
+          echo "checked_at=$(date -u '+%F %T UTC')" >> "$GITHUB_OUTPUT"
 
       - name: Install test tools
         if: steps.plan.outputs.release == 'true'
@@ -114,12 +150,31 @@ jobs:
           git commit -m "release: $VERSION (Tailscale $TS_VERSION)"
           git push
 
+      - name: Record successful check
+        if: steps.plan.outcome == 'success'
+        env:
+          TS_VERSION: ${{ steps.plan.outputs.ts_version }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          RELEASED: ${{ steps.plan.outputs.release }}
+          CHECKED_AT: ${{ steps.plan.outputs.checked_at }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            echo "$GITHUB_RUN_ID" > "$RUNNER_TEMP/xio-stable-checked"
+          fi
+          result="Already current"
+          if [[ "$RELEASED" == true ]]; then result="Published"; fi
+          printf 'Checked Tailscale %s at %s. %s · %s\n' \
+            "$TS_VERSION" "$CHECKED_AT" "$result" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+
   # A scheduled workflow that fails is silent: nobody watches the Actions tab,
   # and the module quietly stops tracking upstream. Leave a trail that reaches
   # the maintainer through GitHub notifications instead.
   notify:
     needs: release
-    if: always()
+    # A skipped check says nothing about recovery from a prior failure.
+    if: >-
+      always() && (needs.release.result == 'failure' ||
+      (needs.release.result == 'success' && needs.release.outputs.checked == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -34,7 +34,7 @@ The WebUI uses sample data in these previews. Device and account names, IP addre
 
 - **No VPN slot used**: `tailscaled` runs in userspace mode by default, so it leaves the routing table alone and coexists with VPN apps such as sing-box. Other devices can still reach services on this phone through its 100.x address.
 - **Supervisor**: restarts `tailscaled` after a crash, with exponential backoff. Disabling the module in the root manager stops the service immediately; enabling it again brings it back without a reboot.
-- **Follows official releases**: GitHub Actions checks the official stable version every 6 hours. When there is a new one, CI packages the module, publishes a Release and updates `update.json`, and the root manager then offers the update.
+- **Follows official releases** · GitHub Actions aims to check Tailscale stable once in each six-hour window. For a new version it builds and publishes the module and updates `update.json` so the root manager can offer the update.
 - **Quick update**: swap the Tailscale binaries on the phone and restart the service without rebooting. A version that fails to start is rolled back automatically.
 - **WebUI**: shows status, IP and device list, and handles login (link or auth key), exit nodes, subnet routes, local proxies, module settings, logs and update checks. Logs are coloured by severity and can be filtered down to warnings or errors only.
 - **Command line**: `tsctl`. Anything the WebUI can do, it can do.
@@ -230,6 +230,10 @@ The data directory is separate from the module directory, so updating or reinsta
    - `BUILD_ARCHES`: architectures to build, `arm64` by default; any of `arm64,arm,x64,x86`.
 
 To ship a module change that does not involve a Tailscale version bump, write the notes under `## Unreleased` in `CHANGELOG.md`, then run Release with **force** checked.
+
+The Release workflow uses six-hour windows starting at 00:00, 06:00, 12:00 and 18:00 UTC. [GitHub can delay or drop scheduled events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule), so it requests a run at minutes 13 and 43 of each hour. The first successful check in a window, including any required release, records a small Actions cache entry. Later runs in that window skip the upstream request. A failed check can retry at the next trigger. A missing cache entry allows an extra check. Manual runs always proceed.
+
+In **Actions → Release**, the run summary shows the window and check result. The **Plan** step runs only when the workflow actually checks for updates. Exact check times depend on GitHub scheduling.
 
 A failed release opens or updates the `Release workflow is failing` issue. Recovery closes it automatically.
 

@@ -41,6 +41,12 @@ expect() {
   echo "  ok   $name"
 }
 rejects() { ! "$@"; }
+plan_result=$(STABLE=1.10.0 plan)
+expect "repeated checks of the same stable version skip publication" grep -Fxq release=false <<< "$plan_result"
+expect "the current revision stays unchanged" grep -Fxq version=v1.10.0-r2 <<< "$plan_result"
+plan_result=$(STABLE=1.11.0 plan)
+expect "new stable metadata triggers an automatic release" grep -Fxq release=true <<< "$plan_result"
+expect "the first module release of a new stable version is r1" grep -Fxq version=v1.11.0-r1 <<< "$plan_result"
 plan_result=$(STABLE=1.9.2 plan)
 expect "older stable metadata never triggers a downgrade" grep -Fxq release=false <<< "$plan_result"
 expect "numeric version ordering keeps the current Tailscale version" grep -Fxq ts_version=1.10.0 <<< "$plan_result"
