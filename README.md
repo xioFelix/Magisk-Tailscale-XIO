@@ -233,7 +233,7 @@ To ship a module change that does not involve a Tailscale version bump, write th
 
 The Release workflow uses six-hour windows starting at 00:00, 06:00, 12:00 and 18:00 UTC. [GitHub can delay or drop scheduled events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule), so it requests a run at minutes 13 and 43 of each hour. The first successful check in a window, including any required release, records a small Actions cache entry. Later runs in that window skip the upstream request. A failed check can retry at the next trigger. A missing cache entry allows an extra check. Manual runs always proceed.
 
-In **Actions → Release**, the run summary shows the window and check result. The **Plan** step runs only when the workflow actually checks for updates. Exact check times depend on GitHub scheduling.
+In **Actions → Release**, the summary of each scheduled run shows the matching cron rule, the runner's UTC time, the window and the result. Each of the 12 time slots has its own rule. A delayed event counts toward the window in which it runs. Look for a successful **Plan** step to confirm an actual check. Exact check times depend on GitHub scheduling.
 
 A failed release opens or updates the `Release workflow is failing` issue. Recovery closes it automatically.
 

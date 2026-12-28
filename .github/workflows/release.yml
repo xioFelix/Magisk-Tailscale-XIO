@@ -9,7 +9,21 @@ name: Release
 
 on:
   schedule:
-    - cron: "13,43 * * * *"
+    # Give each half-hour slot its own schedule event. One rule covering all
+    # 48 daily slots still produced gaps over six hours. These rules cover
+    # the same times and let us identify which slot actually triggered a run.
+    - cron: "13 0,6,12,18 * * *"
+    - cron: "43 0,6,12,18 * * *"
+    - cron: "13 1,7,13,19 * * *"
+    - cron: "43 1,7,13,19 * * *"
+    - cron: "13 2,8,14,20 * * *"
+    - cron: "43 2,8,14,20 * * *"
+    - cron: "13 3,9,15,21 * * *"
+    - cron: "43 3,9,15,21 * * *"
+    - cron: "13 4,10,16,22 * * *"
+    - cron: "43 4,10,16,22 * * *"
+    - cron: "13 5,11,17,23 * * *"
+    - cron: "43 5,11,17,23 * * *"
   workflow_dispatch:
     inputs:
       force:
@@ -42,10 +56,14 @@ jobs:
       - name: Select six-hour UTC window
         if: github.event_name == 'schedule'
         id: window
+        env:
+          CRON: ${{ github.event.schedule }}
         run: |
-          start=$(( $(date -u +%s) / 21600 * 21600 ))
+          now=$(date -u +%s)
+          start=$(( now / 21600 * 21600 ))
           echo "start=$start" >> "$GITHUB_OUTPUT"
           printf '### Check window starting %s\n' "$(date -u -d "@$start" '+%F %H:%M UTC')" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Schedule `%s` · runner time %s\n' "$CRON" "$(date -u -d "@$now" '+%F %T UTC')" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Look up successful check
         if: github.event_name == 'schedule'

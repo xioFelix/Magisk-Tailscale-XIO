@@ -233,7 +233,7 @@ tsctl update check --json
 
 Release 工作流按 UTC 00:00、06:00、12:00、18:00 划分 6 小时时段，对应北京时间 08:00、14:00、20:00、次日 02:00。[GitHub 可能延迟或跳过定时任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，因此每小时第 13、43 分钟各安排一次触发。每个时段首次检查成功且所需发布完成后，工作流会在 Actions 缓存中记录结果，同一时段的后续运行会跳过上游请求。失败后可在下次触发时重试。缓存丢失时会多检查一次。手动运行始终执行。
 
-在 **Actions → Release** 中打开一次定时运行，摘要会显示所属时段和检查结果。查看 **Plan** 步骤是否执行，就能确认这次是否实际检查了版本。具体时间取决于 GitHub 调度。
+每个时段的 12 个触发时间点分别使用一条规则。打开 **Actions → Release** 中的定时运行，摘要会显示触发规则、实际启动时间（UTC）、所属时段和检查结果。延迟到达的任务按实际运行时段处理。查看 **Plan** 步骤是否成功执行，就能确认这次是否实际检查了版本。具体时间取决于 GitHub 调度。
 
 Release 失败时工作流会创建或更新 `Release workflow is failing` 议题，恢复后自动关闭。
 
